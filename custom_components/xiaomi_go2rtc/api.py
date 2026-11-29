@@ -1,0 +1,510 @@
+"""Client for the go2rtc HTTP and WebSocket API.
+
+This integration never sees the Xiaomi account credentials or the pass token.
+go2rtc owns the account: it logs in, keeps the token and mints the P2P
+signatures. Everything here is plain go2rtc API traffic.
+"""
+
+from __future__ import annotations
+
+import base64
+from dataclasses import dataclass, field
+import json
+import logging
+from typing import Any
+
+import aiohttp
+import yaml
+
+from .const import (
+    API_TIMEOUT,
+    LOGIN_ERROR_CAPTCHA,
+    LOGIN_ERROR_VERIFY_EMAIL,
+    LOGIN_ERROR_VERIFY_PHONE,
+)
+
+_LOGGER = logging.getLogger(__name__)
+
+
+class Go2RtcError(Exception):
+    """Base error for the go2rtc client."""
+
+
+class Go2RtcAuthError(Go2RtcError):
+    """The Xiaomi login needs a second step.
+
+    The attributes mirror go2rtc's ``xiaomi.LoginError`` struct: exactly one of
+    them is set, depending on what Xiaomi asked for.
+    """
+
+    def __init__(
+        self,
+        captcha: bytes | None = None,
+        verify_phone: str | None = None,
+        verify_email: str | None = None,
+    ) -> None:
+        """Initialise the error."""
+        super().__init__("xiaomi login needs a second step")
+        self.captcha = captcha
+        self.verify_phone = verify_phone
+        self.verify_email = verify_email
+
+    @property
+    def kind(self) -> str:
+        """Return which second step is needed."""
+        if self.captcha:
+            return LOGIN_ERROR_CAPTCHA
+        if self.verify_phone:
+            return LOGIN_ERROR_VERIFY_PHONE
+        return LOGIN_ERROR_VERIFY_EMAIL
+
+
+@dataclass(frozen=True)
+class XiaomiCamera:
+    """A camera as reported by the Xiaomi cloud through go2rtc."""
+
+    name: str
+    url: str
+    info: str
+    ip: str = ""
+    mac: str = ""
+    did: str = ""
+    model: str = ""
+
+    @classmethod
+    def from_source(cls, source: dict[str, Any]) -> XiaomiCamera:
+        """Build a camera from one entry of go2rtc's ``sources`` array."""
+        url = source.get("url", "")
+        info = source.get("info", "")
+        return cls(
+            name=source.get("name", "") or "Xiaomi camera",
+            url=url,
+            info=info,
+            ip=_parse_field(info, "ip"),
+            mac=_parse_field(info, "mac"),
+            did=_query_value(url, "did"),
+            model=_query_value(url, "model"),
+        )
+
+
+@dataclass(frozen=True)
+class XiaomiStream:
+    """A Xiaomi camera that go2rtc already serves.
+
+    Read only mode works with these: the stream exists, so the Home
+    Assistant only has to point at it.
+    """
+
+    name: str
+    did: str = ""
+    model: str = ""
+    ip: str = ""
+    source: str = ""
+    transcoded: bool = False
+
+
+@dataclass
+class Go2RtcClient:
+    """A thin async client for the go2rtc API."""
+
+    base_url: str
+    session: aiohttp.ClientSession
+    _config: dict[str, Any] = field(default_factory=dict, repr=False)
+
+    @classmethod
+    def create(cls, base_url: str, session: aiohttp.ClientSession) -> Go2RtcClient:
+        """Create a client for the given go2rtc base URL."""
+        return cls(base_url=base_url.rstrip("/"), session=session)
+
+    def _url(self, path: str) -> str:
+        """Return an absolute URL for an API path."""
+        return f"{self.base_url}{path}"
+
+    async def _request_text(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        data: dict[str, Any] | None = None,
+    ) -> str:
+        """Perform an API request and return the raw body.
+
+        This is the only place where the network is touched. The body is
+        returned as it came in, because go2rtc answers some endpoints with
+        YAML and others with JSON.
+        """
+        timeout = aiohttp.ClientTimeout(total=API_TIMEOUT)
+        try:
+            async with self.session.request(
+                method,
+                self._url(path),
+                params=params,
+                data=data,
+                timeout=timeout,
+            ) as resp:
+                body = await resp.text()
+                if resp.status >= 400:
+                    raise Go2RtcError(f"{method} {path} -> {resp.status}: {body[:200]}")
+                return body
+        except TimeoutError as err:
+            raise Go2RtcError(f"timeout talking to go2rtc at {self.base_url}") from err
+        except aiohttp.ClientError as err:
+            raise Go2RtcError(f"cannot reach go2rtc at {self.base_url}") from err
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        data: dict[str, Any] | None = None,
+    ) -> Any:
+        """Perform an API request and return the decoded JSON body."""
+        body = await self._request_text(
+            method, path, params=params, data=data
+        )
+        if not body.strip():
+            return None
+        try:
+            return json.loads(body)
+        except ValueError:
+            return body
+
+    async def get_version(self) -> dict[str, Any]:
+        """Return go2rtc's own info, used to check reachability."""
+        result = await self._request("GET", "/api")
+        if not isinstance(result, dict):
+            raise Go2RtcError("unexpected response from go2rtc")
+        return result
+
+    async def get_config(self) -> dict[str, Any]:
+        """Return the current go2rtc configuration.
+
+        go2rtc answers /api/config with YAML, not JSON. The YAML is only
+        read here; go2rtc itself writes the file back, so the indentation it
+        uses is preserved.
+        """
+        body = await self._request_text("GET", "/api/config")
+        try:
+            parsed = yaml.safe_load(body)
+        except yaml.YAMLError as err:
+            raise Go2RtcError(f"cannot parse the go2rtc config: {err}") from err
+        if not isinstance(parsed, dict):
+            raise Go2RtcError("unexpected response from go2rtc")
+        self._config = parsed
+        return parsed
+
+    async def get_streams(self) -> dict[str, Any]:
+        """Return the known streams and their sources."""
+        result = await self._request("GET", "/api/streams")
+        if not isinstance(result, dict):
+            raise Go2RtcError("unexpected response from go2rtc")
+        return result
+
+    async def get_stream_sources(self, name: str) -> list[str]:
+        """Return the source list of one stream.
+
+        The sources live in the config, not in the runtime stream list, so the
+        config is the authority for what would be written back.
+        """
+        config = await self.get_config()
+        streams = config.get("streams") or {}
+        sources = streams.get(name) or []
+        if isinstance(sources, str):
+            return [sources]
+        return list(sources)
+
+    async def list_xiaomi_streams(self) -> list["XiaomiStream"]:
+        """Return the Xiaomi streams that go2rtc already serves.
+
+        This is what read only mode works with: the streams that go2rtc
+        created for the cameras of the Xiaomi account. No Xiaomi account is
+        needed to see them, because the addressing lives in the stream
+        sources themselves.
+
+        One entry per camera. When go2rtc also serves a transcoded version of
+        a camera, that one is preferred: a camera that speaks H.265 cannot
+        be shown in a browser, and the transcoded stream is the one that
+        works there.
+        """
+        config = await self.get_config()
+        streams = config.get("streams") or {}
+        if not isinstance(streams, dict):
+            return []
+
+        # The did of every camera, and the stream that dials it.
+        base: dict[str, str] = {}
+        details: dict[str, dict[str, str]] = {}
+        for name, sources in streams.items():
+            for source in _as_list(sources):
+                if not isinstance(source, str) or "xiaomi://" not in source:
+                    continue
+                did = query_value(source, "did")
+                if not did or did in base:
+                    continue
+                base[did] = name
+                details[did] = {
+                    "model": query_value(source, "model"),
+                    "ip": _host_of(source),
+                    "source": source,
+                }
+
+        # A transcoded stream points at the stream it transcodes. That makes
+        # it a better choice for a browser than the original.
+        preferred = dict(base)
+        for name, sources in streams.items():
+            for source in _as_list(sources):
+                if not isinstance(source, str) or "ffmpeg:" not in source:
+                    continue
+                origin = _transcode_origin(source)
+                if not origin:
+                    continue
+                for did, base_name in base.items():
+                    if base_name == origin:
+                        preferred[did] = name
+
+        found: list[XiaomiStream] = []
+        for did, base_name in base.items():
+            info = details[did]
+            found.append(
+                XiaomiStream(
+                    name=preferred[did],
+                    did=did,
+                    model=info["model"],
+                    ip=info["ip"],
+                    source=info["source"],
+                    transcoded=preferred[did] != base_name,
+                )
+            )
+        return found
+
+    async def set_stream_sources(self, name: str, sources: list[str]) -> None:
+        """Replace the sources of one stream.
+
+        go2rtc replaces the whole source list on every call, so the caller has
+        to pass every source that should survive.
+        """
+        params: list[tuple[str, str]] = [("name", name)]
+        params.extend(("src", source) for source in sources)
+        await self._request("PUT", "/api/streams", params=params)
+
+    async def delete_stream(self, name: str) -> None:
+        """Delete a stream."""
+        await self._request("DELETE", "/api/streams", params={"src": name})
+
+    async def get_log(self) -> str:
+        """Return the go2rtc log as text.
+
+        The log is where go2rtc writes the resolved Xiaomi URL it dialled.
+        Harvesting that URL is what keeps a camera working without the
+        uplink, so the log has to be readable at runtime.
+        """
+        return await self._request_text("GET", "/api/log")
+
+    async def get_frame(self, name: str) -> bytes | None:
+        """Return a JPEG snapshot of a stream, or None when there is no picture."""
+        timeout = aiohttp.ClientTimeout(total=API_TIMEOUT)
+        try:
+            async with self.session.get(
+                self._url("/api/frame.jpeg"),
+                params={"src": name},
+                timeout=timeout,
+            ) as resp:
+                if resp.status != 200:
+                    return None
+                data = await resp.read()
+                return data or None
+        except (TimeoutError, aiohttp.ClientError):
+            return None
+
+    async def list_xiaomi_users(self) -> list[str]:
+        """Return the Xiaomi user ids go2rtc has a token for.
+
+        An empty list means go2rtc holds no token at all, which means the
+        Xiaomi account has to be logged in first.
+        """
+        result = await self._request("GET", "/api/xiaomi")
+        if isinstance(result, list):
+            return [str(item) for item in result]
+        if isinstance(result, dict) and isinstance(result.get("sources"), list):
+            return []
+        return []
+
+    async def list_xiaomi_cameras(self, user_id: str, region: str) -> list[XiaomiCamera]:
+        """Return the cameras of one Xiaomi account."""
+        params = {"id": user_id}
+        if region:
+            params["region"] = region
+        result = await self._request("GET", "/api/xiaomi", params=params)
+        if not isinstance(result, dict):
+            raise Go2RtcError("unexpected response from go2rtc")
+        sources = result.get("sources") or []
+        return [XiaomiCamera.from_source(item) for item in sources]
+
+    async def xiaomi_login(self, username: str, password: str) -> None:
+        """Log the Xiaomi account in.
+
+        Raises Go2RtcAuthError when Xiaomi asks for a captcha or a phone or
+        email verification code.
+        """
+        await self._xiaomi_login_step({"username": username, "password": password})
+
+    async def xiaomi_login_with_captcha(self, captcha: str) -> None:
+        """Continue the Xiaomi login with the captcha answer."""
+        await self._xiaomi_login_step({"captcha": captcha})
+
+    async def xiaomi_login_with_verify(self, verify: str) -> None:
+        """Continue the Xiaomi login with the verification code."""
+        await self._xiaomi_login_step({"verify": verify})
+
+    async def _xiaomi_login_step(self, data: dict[str, str]) -> None:
+        """Send one step of the Xiaomi login and translate the error shape."""
+        timeout = aiohttp.ClientTimeout(total=API_TIMEOUT)
+        try:
+            async with self.session.post(
+                self._url("/api/xiaomi"),
+                data=data,
+                timeout=timeout,
+            ) as resp:
+                body = await resp.text()
+                if resp.status == 401:
+                    raise _auth_error_from_body(body)
+                if resp.status >= 400:
+                    raise Go2RtcError(f"xiaomi login failed: {resp.status}: {body[:200]}")
+        except TimeoutError as err:
+            raise Go2RtcError("timeout during the Xiaomi login") from err
+        except aiohttp.ClientError as err:
+            raise Go2RtcError("cannot reach go2rtc during the Xiaomi login") from err
+
+
+def _auth_error_from_body(body: str) -> Go2RtcAuthError:
+    """Build an auth error from go2rtc's 401 body.
+
+    go2rtc's ``xiaomi.LoginError.Captcha`` is a ``[]byte``, so Go encodes it as
+    a base64 string. It has to be decoded before the image can be shown.
+    """
+    try:
+        payload = json.loads(body)
+    except ValueError:
+        payload = {}
+    if not isinstance(payload, dict):
+        payload = {}
+    captcha = _decode_captcha(payload.get("captcha"))
+    return Go2RtcAuthError(
+        captcha=captcha,
+        verify_phone=payload.get("verify_phone") or None,
+        verify_email=payload.get("verify_email") or None,
+    )
+
+
+def _decode_captcha(value: Any) -> bytes | None:
+    """Decode the captcha image go2rtc sent.
+
+    Go marshals a []byte as base64. If the value is not valid base64 it is
+    returned as raw bytes, so a captcha is never lost because of an encoding
+    surprise.
+    """
+    if not value:
+        return None
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value)
+    if not isinstance(value, str):
+        return None
+    try:
+        return base64.b64decode(value, validate=True)
+    except (ValueError, TypeError):
+        return value.encode("utf-8", errors="replace")
+
+
+def _parse_field(info: str, key: str) -> str:
+    """Pull one field out of go2rtc's ``ip: x, mac: y`` info string."""
+    for part in info.split(","):
+        name, _, value = part.partition(":")
+        if name.strip().lower() == key:
+            return value.strip()
+    return ""
+
+
+def _as_list(sources: Any) -> list[Any]:
+    """Return the sources of a stream as a list."""
+    if isinstance(sources, str):
+        return [sources]
+    if isinstance(sources, list):
+        return sources
+    return []
+
+
+def _transcode_origin(source: str) -> str:
+    """Return the stream a transcoding source reads from.
+
+    A transcoded stream looks like
+    ``ffmpeg:rtsp://127.0.0.1:8554/xiaomi_cam158#video=h264#audio=aac``.
+    The name of the stream it reads from is the last path element before the
+    fragment.
+    """
+    body = source.split("ffmpeg:", 1)[-1]
+    body = body.split("#", 1)[0]
+    _, _, path = body.partition("://")
+    _, _, path = path.partition("/")
+    path = path.split("?", 1)[0]
+    name = path.rsplit("/", 1)[-1]
+    return name or ""
+
+
+def _host_of(source: str) -> str:
+    """Pull the host out of a go2rtc source URL.
+
+    The Xiaomi sources look like
+    ``xiaomi://<user>:<password>@<ip>?did=<did>&model=<model>``. The
+    password may contain characters that need escaping, so the host is
+    taken from the part after the last ``@``.
+    """
+    _, _, rest = source.partition("://")
+    if not rest:
+        return ""
+    _, _, host = rest.rpartition("@")
+    if not host:
+        host = rest
+    return host.split("?", 1)[0].split("/", 1)[0]
+
+
+def query_value(url: str, key: str) -> str:
+    """Pull one query parameter out of a go2rtc source URL."""
+    _, _, query = url.partition("?")
+    for part in query.split("&"):
+        name, _, value = part.partition("=")
+        if name == key:
+            return value
+    return ""
+
+
+# Kept under its old name so the existing tests keep working.
+_query_value = query_value
+
+
+def encode_captcha(captcha: bytes) -> str:
+    """Encode a captcha image for transport in a config flow."""
+    return base64.b64encode(captcha).decode("ascii")
+
+
+async def wait_for_go2rtc(session: aiohttp.ClientSession, base_url: str) -> bool:
+    """Return True when go2rtc answers on the given base URL."""
+    client = Go2RtcClient.create(base_url, session)
+    try:
+        await client.get_version()
+    except Go2RtcError:
+        return False
+    return True
+
+
+__all__ = [
+    "Go2RtcAuthError",
+    "Go2RtcClient",
+    "Go2RtcError",
+    "XiaomiCamera",
+    "XiaomiStream",
+    "encode_captcha",
+    "query_value",
+    "wait_for_go2rtc",
+]

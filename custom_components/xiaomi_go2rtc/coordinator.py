@@ -1,0 +1,438 @@
+"""Data coordinator for the xiaomi_go2rtc integration.
+
+The coordinator owns the go2rtc client and the list of cameras. It refreshes
+the camera list from the Xiaomi cloud (through go2rtc) and keeps the go2rtc
+streams in sync with it.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import suppress
+import logging
+from typing import Any
+
+from aiohttp import ClientSession
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+
+from .api import Go2RtcClient, Go2RtcError, XiaomiCamera, XiaomiStream, query_value
+from .const import (
+    ATTR_CAMERA_IP,
+    ATTR_DID,
+    ATTR_MAC,
+    ATTR_MODEL,
+    ATTR_STREAM_NAME,
+    ATTR_TRANSPORT,
+    ATTR_XIAOMI_NAME,
+    CONF_CAMERAS,
+    CONF_GO2RTC_URL,
+    CONF_READ_ONLY,
+    CONF_REGION,
+    CONF_RTSP_URL,
+    CONF_STREAM_PREFIX,
+    DEFAULT_REGION,
+    DEFAULT_RTSP_URL,
+    DOMAIN,
+)
+from .signature import CameraTarget, SignatureRefresher
+
+_LOGGER = logging.getLogger(__name__)
+
+# How often the camera list is refreshed. The Xiaomi cloud is not polled for
+# anything else, so this is deliberately slow.
+SCAN_INTERVAL_SECONDS = 300
+
+
+class XiaomiGo2RtcCoordinator(DataUpdateCoordinator[list[dict[str, Any]]]):
+    """Keep the go2rtc streams and the camera list in sync."""
+
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        entry: ConfigEntry,
+        session: ClientSession,
+    ) -> None:
+        """Initialise the coordinator."""
+        super().__init__(
+            hass,
+            _LOGGER,
+            name=f"{DOMAIN}_{entry.entry_id}",
+            update_interval=_timedelta(seconds=SCAN_INTERVAL_SECONDS),
+        )
+        self.entry = entry
+        self.session = session
+        self.go2rtc_url: str = self._value(CONF_GO2RTC_URL, "")
+        self.region: str = self._value(CONF_REGION, DEFAULT_REGION)
+        self.rtsp_base_url: str = self._value(CONF_RTSP_URL, DEFAULT_RTSP_URL)
+        self.stream_prefix: str = self._value(CONF_STREAM_PREFIX, "xiaomi_cam")
+        self.read_only: bool = bool(self._value(CONF_READ_ONLY, False))
+        self.client = Go2RtcClient.create(self.go2rtc_url, session)
+        self.cameras: list[dict[str, Any]] = []
+        self.ws_tasks: set[asyncio.Task] = set()
+        # Streams this integration created itself. Only those may be removed
+        # again when the user deletes a camera device.
+        self.created_streams: set[str] = set()
+        # Keeps the P2P signature fresh, so the camera keeps working when
+        # the uplink to the Xiaomi cloud is down. It is only started when
+        # this integration owns the direct connection to the camera.
+        self.refresher: SignatureRefresher | None = None
+        self.user_id: str = ""
+
+    # --- entry values --------------------------------------------------------
+
+    def _value(self, key: str, default: str) -> str:
+        """Return one setting of the entry.
+
+        The options flow writes to entry.options, the config flow to
+        entry.data. The options win, so a change made after the setup takes
+        effect.
+        """
+        if key in self.entry.options:
+            return self.entry.options[key]
+        return self.entry.data.get(key, default)
+
+    def selected_dids(self) -> set[str]:
+        """Return the dids of the cameras the user chose.
+
+        An empty set means the user did not narrow the selection down, in
+        which case every camera of the account is used.
+        """
+        selection = self._value(CONF_CAMERAS, None)
+        if isinstance(selection, list):
+            return {
+                str(item.get("did"))
+                for item in selection
+                if isinstance(item, dict) and item.get("did")
+            }
+        return set()
+
+    def selected_stream_names(self) -> set[str]:
+        """Return the go2rtc stream names the user chose.
+
+        Only an explicit ``stream_name`` counts. The ``name`` of a camera is
+        the name the Xiaomi app gives it, and that is not the name of a
+        go2rtc stream, so it must not be used for the comparison.
+
+        A selection that was made in normal mode carries no ``stream_name``
+        at all. Those cameras are matched by their did instead, see
+        :meth:`selected_dids`.
+        """
+        selection = self._value(CONF_CAMERAS, None)
+        if isinstance(selection, list):
+            names = {
+                str(item.get("stream_name"))
+                for item in selection
+                if isinstance(item, dict) and item.get("stream_name")
+            }
+            return names
+        return set()
+
+    # --- helpers -------------------------------------------------------------
+
+    def webrtc_ws_url(self, stream_name: str) -> str:
+        """Return the go2rtc WebSocket URL for one stream."""
+        base = self.go2rtc_url.rstrip("/")
+        if base.startswith("https://"):
+            base = "wss://" + base[len("https://") :]
+        elif base.startswith("http://"):
+            base = "ws://" + base[len("http://") :]
+        return f"{base}/api/ws?src={stream_name}"
+
+    async def get_frame(self, stream_name: str) -> bytes | None:
+        """Return a JPEG snapshot of a stream."""
+        return await self.client.get_frame(stream_name)
+
+    async def _async_update_data(self) -> list[dict[str, Any]]:
+        """Refresh the camera list and the go2rtc streams."""
+        if self.read_only:
+            return await self._async_update_data_read_only()
+
+        try:
+            users = await self.client.list_xiaomi_users()
+        except Go2RtcError as err:
+            raise UpdateFailed(f"cannot reach go2rtc: {err}") from err
+
+        if not users:
+            _LOGGER.debug("go2rtc holds no Xiaomi token, keeping the current cameras")
+            return self.cameras
+
+        user_id = users[0]
+        self.user_id = user_id
+
+        try:
+            cloud_cameras = await self.client.list_xiaomi_cameras(user_id, self.region)
+        except Go2RtcError as err:
+            raise UpdateFailed(f"cannot list the Xiaomi cameras: {err}") from err
+
+        selected = self.selected_dids()
+        if selected:
+            cloud_cameras = [
+                camera for camera in cloud_cameras if camera.did in selected
+            ]
+
+        cameras = await self._sync_streams(cloud_cameras)
+        self.cameras = cameras
+        self._sync_refresher(cameras)
+        return cameras
+
+    def _sync_refresher(self, cameras: list[dict[str, Any]]) -> None:
+        """Keep the signature refresher in step with the camera list.
+
+        The refresher is what makes a camera work without the uplink, so it
+        only runs when this integration owns the direct connection to the
+        camera. In read only mode the camera belongs to another go2rtc and
+        this integration must not touch it.
+        """
+        if self.read_only:
+            return
+
+        targets = [
+            CameraTarget(
+                stream_name=str(camera.get(ATTR_STREAM_NAME, "")),
+                did=str(camera.get(ATTR_DID, "")),
+                ip=str(camera.get(ATTR_CAMERA_IP, "")),
+                model=str(camera.get(ATTR_MODEL, "")),
+                user_id=self.user_id,
+                transport=self._transport_for(camera),
+            )
+            for camera in cameras
+            if camera.get(ATTR_STREAM_NAME) and camera.get(ATTR_DID)
+        ]
+
+        if self.refresher is None:
+            self.refresher = SignatureRefresher(self.client, targets)
+            self.refresher.start()
+        else:
+            self.refresher.set_cameras(targets)
+
+    def _transport_for(self, camera: dict[str, Any]) -> str:
+        """Return the transport a camera needs.
+
+        go2rtc decides this itself: a cs2 camera only answers over UDP, and
+        go2rtc picks the right transport when it dials. The transport comes
+        back in the URL it logs, so an empty value means "keep whatever
+        go2rtc chose" rather than a guess that could break the dial.
+        """
+        return str(camera.get(ATTR_TRANSPORT, "") or "")
+
+    async def _async_update_data_read_only(self) -> list[dict[str, Any]]:
+        """Refresh the camera list in read only mode.
+
+        Read only mode never touches the Xiaomi cloud and never writes to
+        go2rtc. It only looks at the streams that go2rtc already serves and
+        points Home Assistant at them.
+
+        That is what makes a second Home Assistant safe: the camera keeps
+        its single direct session on the go2rtc that owns it, and the other
+        Home Assistant pulls the picture over RTSP.
+        """
+        try:
+            streams = await self.client.list_xiaomi_streams()
+        except Go2RtcError as err:
+            raise UpdateFailed(f"cannot read the go2rtc streams: {err}") from err
+
+        if not streams:
+            _LOGGER.debug("go2rtc serves no Xiaomi stream, keeping the current cameras")
+            return self.cameras
+
+        selected_names = self.selected_stream_names()
+        selected_dids = self.selected_dids()
+        if selected_names or selected_dids:
+            # A camera is kept when either the did or the stream name matches.
+            # A selection that was made in normal mode only carries the did,
+            # a selection that was made in read only mode carries the stream
+            # name. Both have to keep working, because the mode can be
+            # switched after the setup.
+            streams = [
+                stream
+                for stream in streams
+                if stream.name in selected_names or stream.did in selected_dids
+            ]
+
+        cameras = [_read_only_camera(stream) for stream in streams]
+        self.cameras = cameras
+        return cameras
+
+    async def _sync_streams(
+        self, cloud_cameras: list[XiaomiCamera]
+    ) -> list[dict[str, Any]]:
+        """Make the go2rtc streams match the cameras of the account.
+
+        A camera that go2rtc already serves keeps its stream untouched: it may
+        carry a resolved P2P signature that the refresher maintains, and
+        rewriting it would throw that signature away.
+
+        A camera that go2rtc does not know yet gets a stream of its own. The
+        stream is named after the did of the camera, because an IP changes
+        while a did does not.
+        """
+        try:
+            config = await self.client.get_config()
+        except Go2RtcError as err:
+            raise UpdateFailed(f"cannot read the go2rtc config: {err}") from err
+
+        existing = config.get("streams") or {}
+        by_did = _streams_by_did(existing)
+
+        cameras: list[dict[str, Any]] = []
+        for camera in cloud_cameras:
+            stream_name = by_did.get(camera.did)
+            if stream_name is None:
+                stream_name = self._stream_name(camera)
+                try:
+                    await self.client.set_stream_sources(stream_name, [camera.url])
+                except Go2RtcError as err:
+                    _LOGGER.error(
+                        "Cannot create the go2rtc stream %s: %s", stream_name, err
+                    )
+                    continue
+                self.created_streams.add(stream_name)
+
+            cameras.append(
+                {
+                    ATTR_STREAM_NAME: stream_name,
+                    ATTR_XIAOMI_NAME: camera.name,
+                    ATTR_CAMERA_IP: camera.ip,
+                    ATTR_DID: camera.did,
+                    ATTR_MODEL: camera.model,
+                    ATTR_MAC: camera.mac,
+                    ATTR_TRANSPORT: query_value(camera.url, "transport"),
+                }
+            )
+
+        return cameras
+
+    def _stream_name(self, camera: XiaomiCamera) -> str:
+        """Return the go2rtc stream name of one camera.
+
+        The did is the identity of a camera; its IP changes over time, so it
+        must not be part of the name.
+        """
+        if camera.did:
+            return f"{self.stream_prefix}{camera.did}"
+        return f"{self.stream_prefix}_camera"
+
+    async def remove_camera(self, stream_name: str) -> None:
+        """Remove a stream this integration created itself.
+
+        A stream that go2rtc already had before is left alone: something else
+        may be using it.
+
+        In read only mode nothing is ever removed: this integration did not
+        create the stream and does not own it.
+        """
+        if self.read_only:
+            _LOGGER.debug(
+                "Read only mode keeps the go2rtc stream %s, this integration does not own it",
+                stream_name,
+            )
+            return
+        if stream_name not in self.created_streams:
+            _LOGGER.debug(
+                "Keeping the go2rtc stream %s, this integration did not create it",
+                stream_name,
+            )
+            return
+        with suppress(Go2RtcError):
+            await self.client.delete_stream(stream_name)
+        self.created_streams.discard(stream_name)
+
+    async def close(self) -> None:
+        """Release everything the coordinator holds."""
+        for task in list(self.ws_tasks):
+            task.cancel()
+        self.ws_tasks.clear()
+        if self.refresher is not None:
+            await self.refresher.stop()
+            self.refresher = None
+
+
+def _as_list(sources: Any) -> list[Any]:
+    """Return the sources of a stream as a list."""
+    if isinstance(sources, str):
+        return [sources]
+    if isinstance(sources, list):
+        return sources
+    return []
+
+
+def _transcode_origin(source: str) -> str:
+    """Return the stream a transcoding source reads from.
+
+    A transcoded stream looks like
+    ``ffmpeg:rtsp://127.0.0.1:8554/xiaomi_cam158#video=h264#audio=aac``.
+    The name of the stream it reads from is the last path element before the
+    fragment.
+    """
+    body = source.split("ffmpeg:", 1)[-1]
+    body = body.split("#", 1)[0]
+    _, _, path = body.partition("://")
+    _, _, path = path.partition("/")
+    path = path.split("?", 1)[0]
+    name = path.rsplit("/", 1)[-1]
+    return name or ""
+
+
+def _read_only_camera(stream: XiaomiStream) -> dict[str, Any]:
+    """Turn one existing go2rtc stream into a camera description.
+
+    The camera name is taken from the stream name, because read only mode
+    never sees the Xiaomi cloud and therefore never learns the name the
+    camera has in the app.
+    """
+    return {
+        ATTR_STREAM_NAME: stream.name,
+        ATTR_XIAOMI_NAME: stream.name,
+        ATTR_CAMERA_IP: stream.ip,
+        ATTR_DID: stream.did,
+        ATTR_MODEL: stream.model,
+        ATTR_MAC: "",
+    }
+
+
+def _streams_by_did(streams: dict[str, Any]) -> dict[str, str]:
+    """Map every did that appears in a source to the stream that serves it.
+
+    A camera that go2rtc already knows is found this way, whatever the stream
+    is called. That keeps a second direct connection to the same camera from
+    being created.
+
+    When go2rtc also serves a transcoded version of a camera, that one wins.
+    A camera that speaks H.265 cannot be shown in a browser, and the
+    transcoded stream is the one that works there.
+    """
+    base: dict[str, str] = {}
+    for name, sources in streams.items():
+        for source in _as_list(sources):
+            if not isinstance(source, str):
+                continue
+            did = query_value(source, "did")
+            if did and did not in base:
+                base[did] = name
+
+    # A transcoding stream reads from the stream it transcodes. That makes it
+    # a better choice for a browser than the original.
+    found = dict(base)
+    for name, sources in streams.items():
+        for source in _as_list(sources):
+            if not isinstance(source, str) or "ffmpeg:" not in source:
+                continue
+            origin = _transcode_origin(source)
+            if not origin:
+                continue
+            for did, base_name in base.items():
+                if base_name == origin:
+                    found[did] = name
+    return found
+
+
+def _timedelta(seconds: int) -> Any:
+    """Return a timedelta, kept separate to avoid a top-level import."""
+    from datetime import timedelta
+
+    return timedelta(seconds=seconds)
+
+
+__all__ = ["XiaomiGo2RtcCoordinator"]

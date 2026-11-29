@@ -1,0 +1,8 @@
+{
+  "name": "Xiaomi go2rtc local",
+  "content_in_root": false,
+  "render_readme": true,
+  "homeassistant": "2025.1.0",
+  "zip_release": false,
+  "filename": "xiaomi_go2rtc.zip"
+}
