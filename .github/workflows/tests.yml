@@ -1,4 +1,5 @@
 name: Tests
+
 on:
   push:
     branches: [main]
@@ -14,10 +15,16 @@ jobs:
         with:
           python-version: "3.12"
 
+      # The version of the test harness decides which Home Assistant release
+      # the tests run against. Pinning it keeps the run reproducible: an
+      # unpinned install pulls the newest Home Assistant, which regularly
+      # breaks the tests without touching this integration.
       - name: Install the test dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pytest pytest-asyncio pytest-homeassistant-custom-component
+          pip install \
+            "pytest-homeassistant-custom-component==0.13.205" \
+            pytest pytest-asyncio aiohttp av
 
       - name: Run the tests
-        run: pytest tests/ -q
+        run: python -m pytest tests/ -q
