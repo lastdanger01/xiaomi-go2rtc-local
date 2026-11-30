@@ -25,6 +25,8 @@ from .const import (
     ATTR_MODEL,
     ATTR_STREAM_NAME,
     ATTR_TRANSPORT,
+    ATTR_TRANSCODE_STREAM,
+    ATTR_VIDEO_CODEC,
     ATTR_XIAOMI_NAME,
     CONF_CAMERAS,
     CONF_GO2RTC_URL,
@@ -37,7 +39,13 @@ from .const import (
     DOMAIN,
     rtsp_url_for,
 )
-from .signature import CameraTarget, SignatureRefresher
+from .signature import CameraTarget, SignatureRefresher, put_stream
+from .transcode import (
+    needs_transcode,
+    transcode_name,
+    transcode_source,
+    video_codec,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -334,7 +342,102 @@ class XiaomiGo2RtcCoordinator(DataUpdateCoordinator[list[dict[str, Any]]]):
                 }
             )
 
+        await self._sync_transcodes(cameras)
         return cameras
+
+    async def _sync_transcodes(self, cameras: list[dict[str, Any]]) -> None:
+        """Give every camera a stream a browser can actually show.
+
+        A Xiaomi camera that speaks H.265 has no picture in a browser: Chrome
+        has no H.265 decoder for WebRTC. go2rtc can fix that by transcoding
+        to H.264, but only if somebody creates the transcoding stream.
+
+        A Home Assistant that only reads the streams of another go2rtc can
+        pick the transcoded stream that is already there. A Home Assistant
+        that builds its own streams has to create it, and that is what this
+        does. Without it the camera shows up in Home Assistant and stays
+        black.
+
+        The probe also brings back the resolved signature of the camera, so
+        the same call that finds out the codec also keeps the camera
+        reachable without the uplink.
+        """
+        for camera in cameras:
+            stream_name = str(camera.get(ATTR_STREAM_NAME, ""))
+            if not stream_name:
+                continue
+
+            probe = await self.client.probe_stream(stream_name)
+            if probe.resolved_url:
+                await self._write_resolved(stream_name, probe.resolved_url)
+
+            codec = video_codec(probe.medias)
+            if not needs_transcode(codec):
+                continue
+
+            target = transcode_name(stream_name)
+            source = transcode_source(self.rtsp_base_url, stream_name)
+            try:
+                current = await self.client.get_stream_sources(target)
+            except Go2RtcError:
+                current = None
+
+            if current != [source]:
+                try:
+                    await self.client.set_stream_sources(target, [source])
+                except Go2RtcError as err:
+                    _LOGGER.error(
+                        "Cannot create the transcoding stream %s: %s", target, err
+                    )
+                    continue
+                self.created_streams.add(target)
+
+            # The entity points at the transcoded stream, because that is
+            # the one a browser can show.
+            camera[ATTR_STREAM_NAME] = target
+            camera[ATTR_VIDEO_CODEC] = codec
+            camera[ATTR_TRANSCODE_STREAM] = target
+
+            await self._preload(target)
+
+    async def _write_resolved(self, stream_name: str, resolved: str) -> None:
+        """Write a resolved signature back into a stream.
+
+        The resolved source comes first, so go2rtc uses it without asking
+        the cloud. The cloud source stays behind it as a fallback, because
+        it is the only one that can mint a fresh signature once the uplink
+        is back.
+        """
+        try:
+            current = await self.client.get_stream_sources(stream_name)
+        except Go2RtcError:
+            return
+        if not current:
+            return
+
+        already = [source for source in current if source.startswith("xiaomi://")]
+        if already and already[0] == resolved:
+            return
+
+        cloud = next((s for s in current if s.startswith("xiaomi://")), "")
+        sources = [resolved]
+        if cloud and cloud != resolved:
+            sources.append(cloud)
+        else:
+            sources.extend(s for s in current if not s.startswith("xiaomi://"))
+        await put_stream(self.client, stream_name, sources)
+
+    async def _preload(self, stream_name: str) -> None:
+        """Keep a transcoded stream warm.
+
+        Without a preload the transcoder is stopped when nobody is watching,
+        and the next time the picture is opened the whole chain - dial the
+        camera, start ffmpeg, wait for the first frame - has to start over.
+        """
+        try:
+            await self.client.set_preload(stream_name)
+        except Go2RtcError as err:
+            _LOGGER.debug("Cannot preload %s: %s", stream_name, err)
 
     def _stream_name(self, camera: XiaomiCamera) -> str:
         """Return the go2rtc stream name of one camera.

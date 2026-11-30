@@ -96,3 +96,10 @@ ATTR_TRANSPORT: Final = "transport"
 CONF_CAMERA_NAME: Final = "name"
 CONF_CAMERA_URL: Final = "url"
 CONF_CAMERA_INFO: Final = "info"
+
+# The video codec the camera was found to speak. It tells the user why a
+# picture is transcoded.
+ATTR_VIDEO_CODEC: Final = "video_codec"
+
+# The stream that transcodes the camera to a codec a browser can show.
+ATTR_TRANSCODE_STREAM: Final = "transcode_stream"

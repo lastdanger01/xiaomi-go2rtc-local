@@ -22,6 +22,7 @@ from .const import (
     LOGIN_ERROR_VERIFY_EMAIL,
     LOGIN_ERROR_VERIFY_PHONE,
 )
+from .transcode import transcode_origin
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -85,6 +86,19 @@ class XiaomiCamera:
             did=_query_value(url, "did"),
             model=_query_value(url, "model"),
         )
+
+
+@dataclass(frozen=True)
+class StreamProbe:
+    """What a probe of one go2rtc stream found out.
+
+    The medias are the media lines go2rtc wrote, for example
+    ``video, recvonly, H265``. The resolved URL is the source go2rtc dialled
+    the camera with, which carries the P2P signature.
+    """
+
+    medias: list[str] = field(default_factory=list)
+    resolved_url: str = ""
 
 
 @dataclass(frozen=True)
@@ -293,6 +307,70 @@ class Go2RtcClient:
         """Delete a stream."""
         await self._request("DELETE", "/api/streams", params={"src": name})
 
+    async def probe_stream(self, name: str) -> "StreamProbe":
+        """Ask go2rtc what a stream really carries.
+
+        The probe does three things at once, and all three matter:
+
+        - It makes go2rtc **dial the camera**. That is what puts a resolved
+          signature into the producer URL.
+        - It reports the **codecs** of the camera, so a Home Assistant that
+          builds its own streams can tell whether the picture will play in
+          a browser.
+        - It reports the **resolved URL** of the producer, which is the
+          signature that has to be written back to keep the camera working
+          without the uplink.
+
+        A stream that is not there yet, or a camera that does not answer,
+        gives an empty result rather than an error: the caller treats that
+        as "not known yet" and tries again later.
+        """
+        try:
+            body = await self._request_text(
+                "GET", "/api/streams", params={"src": name, "video": ""}
+            )
+        except Go2RtcError as err:
+            _LOGGER.debug("Cannot probe %s: %s", name, err)
+            return StreamProbe()
+
+        try:
+            payload = json.loads(body)
+        except ValueError:
+            return StreamProbe()
+        if not isinstance(payload, dict):
+            return StreamProbe()
+
+        medias: list[str] = []
+        resolved: str = ""
+        for producer in payload.get("producers") or []:
+            if not isinstance(producer, dict):
+                continue
+            for media in producer.get("medias") or []:
+                if isinstance(media, str) and media not in medias:
+                    medias.append(media)
+            url = producer.get("url")
+            if isinstance(url, str) and url.startswith("xiaomi://"):
+                # The resolved source is the one that carries a signature.
+                # A cloud source has no signature, so it is not useful here.
+                if "client_private" in url:
+                    resolved = url
+
+        return StreamProbe(medias=medias, resolved_url=resolved)
+
+    async def set_preload(self, name: str) -> None:
+        """Keep a stream warm.
+
+        Without a preload the producer is stopped when nobody is watching,
+        and every time the picture is opened the camera has to be dialled
+        again. On a Xiaomi camera that takes about sixteen seconds, so the
+        preload turns a slow picture into a fast one.
+        """
+        await self._request("PUT", "/api/preload", params={"src": name, "video": "h264"})
+
+    async def delete_preload(self, name: str) -> None:
+        """Stop keeping a stream warm."""
+        await self._request("DELETE", "/api/preload", params={"src": name})
+
     async def get_log_level(self) -> str:
         """Return the log level of the go2rtc instance.
 
@@ -459,13 +537,7 @@ def _transcode_origin(source: str) -> str:
     The name of the stream it reads from is the last path element before the
     fragment.
     """
-    body = source.split("ffmpeg:", 1)[-1]
-    body = body.split("#", 1)[0]
-    _, _, path = body.partition("://")
-    _, _, path = path.partition("/")
-    path = path.split("?", 1)[0]
-    name = path.rsplit("/", 1)[-1]
-    return name or ""
+    return transcode_origin(source)
 
 
 def _host_of(source: str) -> str:

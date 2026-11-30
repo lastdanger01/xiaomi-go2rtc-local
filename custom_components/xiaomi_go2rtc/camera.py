@@ -39,6 +39,8 @@ from .const import (
     ATTR_MAC,
     ATTR_MODEL,
     ATTR_STREAM_NAME,
+    ATTR_TRANSCODE_STREAM,
+    ATTR_VIDEO_CODEC,
     ATTR_XIAOMI_NAME,
     DOMAIN,
 )
@@ -93,6 +95,7 @@ class XiaomiGo2RtcCamera(CoordinatorEntity[XiaomiGo2RtcCoordinator], Camera):
         self._stream_name: str = camera[ATTR_STREAM_NAME]
         self._attr_unique_id = camera.get(ATTR_DID) or self._stream_name
         self._attr_name = camera.get(ATTR_XIAOMI_NAME) or self._stream_name
+
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, self._attr_unique_id)},
             name=self._attr_name,
@@ -107,9 +110,25 @@ class XiaomiGo2RtcCamera(CoordinatorEntity[XiaomiGo2RtcCoordinator], Camera):
         self._sessions: dict[str, ClientWebSocketResponse] = {}
 
     @property
+    def stream_name(self) -> str:
+        """Return the stream this entity shows.
+
+        The coordinator can replace the native stream with a transcoded one
+        after the fact, when it finds out that the camera speaks a codec a
+        browser cannot use. The entity has to follow that change, otherwise
+        it keeps pointing at a stream that stays black.
+        """
+        for camera in self.coordinator.cameras:
+            if (camera.get(ATTR_DID) or "") == (self._camera.get(ATTR_DID) or ""):
+                name = str(camera.get(ATTR_STREAM_NAME) or "")
+                if name:
+                    return name
+        return self._stream_name
+
+    @property
     def _rtsp_url(self) -> str:
         """Return the RTSP URL of this camera."""
-        return f"{self.coordinator.rtsp_base_url}/{self._stream_name}"
+        return f"{self.coordinator.rtsp_base_url}/{self.stream_name}"
 
     async def stream_source(self) -> str | None:
         """Return the RTSP source, used for the HLS fallback."""
@@ -119,13 +138,20 @@ class XiaomiGo2RtcCamera(CoordinatorEntity[XiaomiGo2RtcCoordinator], Camera):
         self, width: int | None = None, height: int | None = None
     ) -> bytes | None:
         """Return a still image, taken by go2rtc."""
-        return await self.coordinator.get_frame(self._stream_name)
+        return await self.coordinator.get_frame(self.stream_name)
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         """Return the camera details as attributes."""
-        attrs: dict[str, Any] = {ATTR_STREAM_NAME: self._stream_name}
-        for key in (ATTR_CAMERA_IP, ATTR_DID, ATTR_MODEL, ATTR_MAC):
+        attrs: dict[str, Any] = {ATTR_STREAM_NAME: self.stream_name}
+        for key in (
+            ATTR_CAMERA_IP,
+            ATTR_DID,
+            ATTR_MODEL,
+            ATTR_MAC,
+            ATTR_VIDEO_CODEC,
+            ATTR_TRANSCODE_STREAM,
+        ):
             if self._camera.get(key):
                 attrs[key] = self._camera[key]
         return attrs
@@ -138,7 +164,7 @@ class XiaomiGo2RtcCamera(CoordinatorEntity[XiaomiGo2RtcCoordinator], Camera):
         """Handle a WebRTC offer by negotiating it with go2rtc."""
         from homeassistant.components.camera import WebRTCError
 
-        ws_url = self.coordinator.webrtc_ws_url(self._stream_name)
+        ws_url = self.coordinator.webrtc_ws_url(self.stream_name)
 
         try:
             ws = await self.coordinator.session.ws_connect(ws_url, heartbeat=30)
@@ -177,7 +203,7 @@ class XiaomiGo2RtcCamera(CoordinatorEntity[XiaomiGo2RtcCoordinator], Camera):
             except asyncio.CancelledError:
                 raise
             except Exception as err:  # noqa: BLE001
-                _LOGGER.debug("WebRTC session for %s ended: %s", self._stream_name, err)
+                _LOGGER.debug("WebRTC session for %s ended: %s", self.stream_name, err)
 
         reader = asyncio.create_task(read_messages())
 
