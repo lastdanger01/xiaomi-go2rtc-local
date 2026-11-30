@@ -15,5 +15,5 @@
   "iot_class": "local_push",
   "issue_tracker": "https://github.com/lastdanger01/xiaomi-go2rtc-local/issues",
   "requirements": [],
-  "version": "1.3.1"
+  "version": "1.3.0"
 }
