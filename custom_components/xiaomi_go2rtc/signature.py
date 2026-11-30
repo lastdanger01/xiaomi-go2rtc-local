@@ -44,6 +44,7 @@ import asyncio
 import json
 import logging
 import re
+import socket
 import time
 import urllib.parse
 from dataclasses import dataclass
@@ -84,6 +85,9 @@ class CameraTarget:
     # The transport the camera was dialled with. Empty means go2rtc picks it,
     # which is the safe default: a wrong value stops the camera answering.
     transport: str = ""
+    # The RTSP base of the go2rtc that serves the camera. It is needed to
+    # pull the stream, which is what makes go2rtc dial the camera at all.
+    rtsp_base: str = ""
 
 
 def _is_cloud_source(source: str) -> bool:
@@ -118,23 +122,30 @@ def cloud_source(camera: CameraTarget) -> str:
 def normalize_resolved(url: str, camera: CameraTarget) -> str:
     """Keep the resolved URL pointing at the camera it belongs to.
 
-    The harvested signature carries whatever transport the last dial used.
-    A cs2 camera only answers over UDP, so the transport of the camera is
-    forced onto the URL.
+    The signature belongs to a device, not to an address. A camera that
+    changes its IP keeps the same signature, so the URL is rewritten to
+    the address the camera has right now - otherwise the source would
+    keep dialling an address that no longer exists.
+
+    The transport is forced as well: a cs2 camera only answers over UDP.
     """
     parts = urllib.parse.urlsplit(url)
-    if parts.hostname != camera.ip:
-        return url
-    if not camera.transport:
-        return url
     query = {
         key: value[0]
         for key, value in urllib.parse.parse_qs(parts.query).items()
     }
-    if query.get("transport") != camera.transport:
+    changed = False
+
+    if parts.hostname != camera.ip:
+        query.pop("host", None)
+        changed = True
+    if camera.transport and query.get("transport") != camera.transport:
         query["transport"] = camera.transport
-        return f"xiaomi://{camera.ip}?{urllib.parse.urlencode(query)}"
-    return url
+        changed = True
+
+    if not changed:
+        return url
+    return f"xiaomi://{camera.ip}?{urllib.parse.urlencode(query)}"
 
 
 def signature_age_ok(
@@ -145,6 +156,77 @@ def signature_age_ok(
         return True
     age_minutes = (time.time() * 1000 - resolved_at_ms) / 60000.0
     return age_minutes < max_age_minutes
+
+
+async def rtsp_describe(
+    rtsp_base: str, stream: str, timeout: float = 15.0
+) -> tuple[str | None, str]:
+    """DESCRIBE an RTSP stream with plain sockets.
+
+    A DESCRIBE is enough to make go2rtc dial the camera; the media does not
+    have to flow. It works without ffmpeg on the host, which matters
+    because Home Assistant does not always have it.
+    """
+    parts = urllib.parse.urlsplit(rtsp_base)
+    host = parts.hostname or "127.0.0.1"
+    port = parts.port or 554
+
+    def _describe() -> tuple[str | None, str]:
+        try:
+            sock = socket.create_connection((host, port), timeout=timeout)
+        except OSError:
+            return None, ""
+        try:
+            sock.settimeout(timeout)
+            request = (
+                f"DESCRIBE rtsp://{host}:{port}/{stream} RTSP/1.0\r\n"
+                "CSeq: 1\r\n"
+                "Accept: application/sdp\r\n"
+                "User-Agent: xiaomi-go2rtc-local\r\n\r\n"
+            )
+            sock.sendall(request.encode())
+            buffer = b""
+            while b"\r\n\r\n" not in buffer:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                buffer += chunk
+            head, _, rest = buffer.partition(b"\r\n\r\n")
+            match = re.search(rb"Content-Length:\s*(\d+)", head, re.I)
+            want = int(match.group(1)) if match else 0
+            body = rest
+            while len(body) < want:
+                chunk = sock.recv(4096)
+                if not chunk:
+                    break
+                body += chunk
+            status = head.decode(errors="replace").split("\r\n")[0]
+            return status, body[:want].decode(errors="replace")
+        except OSError:
+            return None, ""
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    return await asyncio.get_running_loop().run_in_executor(None, _describe)
+
+
+async def trigger_dial(
+    rtsp_base: str, stream: str, timeout: float = 45.0
+) -> None:
+    """Pull the stream so go2rtc dials the camera and logs its URL.
+
+    This is what breaks the deadlock. go2rtc only writes the resolved URL
+    into its log when it actually dials the camera. When nobody is looking
+    at the picture, nothing dials, no signature shows up in the log, and
+    the refresher has nothing to harvest. Pulling the stream forces the
+    dial, and the signature appears.
+    """
+    status, _ = await rtsp_describe(rtsp_base, stream, timeout=timeout)
+    if status is None:
+        _LOGGER.debug("Cannot pull %s to force a dial", stream)
 
 
 async def harvest(
@@ -177,12 +259,19 @@ async def harvest(
             continue
         raw = message.split("xiaomi: dial ", 1)[1].strip()
         if camera is not None:
-            parts = urllib.parse.urlsplit(raw)
-            if parts.hostname != camera.ip:
-                continue
+            # The did is the stable identity of a camera. The IP changes
+            # over time, so matching on the IP alone would miss the
+            # signature as soon as the camera got a new address.
             did = query_value(raw, "did")
-            if did not in ("", camera.did):
-                continue
+            if did:
+                if did != camera.did:
+                    continue
+            else:
+                # A dial line without a did can only be told apart by its
+                # address.
+                parts = urllib.parse.urlsplit(raw)
+                if parts.hostname != camera.ip:
+                    continue
         timestamp = int(entry.get("time", 0))
         if best is None or timestamp > best[0]:
             best = (timestamp, raw)
@@ -246,6 +335,15 @@ async def refresh_camera(
     cloud source is the one that can always dial.
     """
     resolved, timestamp = await harvest(client, camera)
+
+    # No signature in the log yet, or it is too old to use. Pulling the
+    # stream makes go2rtc dial the camera, and the dial is what puts a
+    # fresh signature into the log. Without this the refresher deadlocks:
+    # nobody watches the picture, nothing dials, nothing can be harvested.
+    if (resolved is None or not signature_age_ok(timestamp)) and camera.rtsp_base:
+        await trigger_dial(camera.rtsp_base, camera.stream_name)
+        resolved, timestamp = await harvest(client, camera)
+
     if resolved is None or not signature_age_ok(timestamp):
         # Either nothing was harvested or the signature is too old to be
         # worth using. Write the cloud source first so go2rtc dials the
@@ -376,4 +474,5 @@ __all__ = [
     "normalize_resolved",
     "refresh_camera",
     "signature_age_ok",
+    "trigger_dial",
 ]

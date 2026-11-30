@@ -20,6 +20,21 @@ def auto_enable_custom_integrations(enable_custom_integrations: Any) -> None:
 
 
 @pytest.fixture(autouse=True)
+def no_real_network() -> Any:
+    """Keep the tests off the network.
+
+    The signature refresher pulls a stream to make go2rtc dial the camera.
+    A real pull would try to reach an RTSP server, which is slow and
+    reaches outside the test.
+    """
+    with patch(
+        "custom_components.xiaomi_go2rtc.signature.rtsp_describe",
+        new=AsyncMock(return_value=(None, "")),
+    ):
+        yield
+
+
+@pytest.fixture(autouse=True)
 def expected_lingering_timers() -> bool:
     """Allow the coordinator's update interval timer to linger."""
     return True

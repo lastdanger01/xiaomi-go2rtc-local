@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import urllib.parse
 from typing import Final
 
 DOMAIN: Final = "xiaomi_go2rtc"
@@ -29,6 +30,33 @@ DEFAULT_REGION: Final = "cn"
 DEFAULT_GO2RTC_URL: Final = "http://localhost:1984"
 DEFAULT_RTSP_URL: Final = "rtsp://localhost:8554"
 DEFAULT_STREAM_PREFIX: Final = "xiaomi_cam"
+
+
+def rtsp_url_for(go2rtc_url: str) -> str:
+    """Return the RTSP address that belongs to a go2rtc API address.
+
+    go2rtc serves RTSP on port 8554 and its API on port 1984. Filling in
+    both by hand is a chance to get them out of step, and a wrong RTSP
+    address means the signature refresher cannot pull the stream - which
+    is what keeps the camera alive when the uplink is down.
+
+    An address that is already an RTSP one is returned unchanged.
+    """
+    address = (go2rtc_url or "").strip()
+    if not address:
+        return DEFAULT_RTSP_URL
+    if address.startswith("rtsp://") or address.startswith("rtsps://"):
+        return address
+
+    parts = urllib.parse.urlsplit(address if "//" in address else f"//{address}")
+    host = parts.hostname or "localhost"
+    port = parts.port
+    if port == 1984:
+        port = 8554
+    elif port is None:
+        port = 8554
+    scheme = "rtsps" if parts.scheme == "https" else "rtsp"
+    return f"{scheme}://{host}:{port}"
 
 # Xiaomi cloud regions understood by go2rtc. The empty string is the default
 # endpoint (api.io.mi.com); the rest map to regional endpoints.

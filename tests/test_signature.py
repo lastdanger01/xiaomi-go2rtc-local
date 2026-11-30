@@ -279,3 +279,94 @@ async def test_refresh_keeps_the_cloud_source_where_it_is() -> None:
     written = client.set_stream_sources.await_args.args[1]
     assert written[0] == SIGNED_URL
     assert written[1] == cloud_source(CAMERA)
+
+
+@pytest.mark.asyncio
+async def test_harvest_matches_on_the_did_when_the_ip_changed() -> None:
+    """A camera keeps its signature when it changes its IP.
+
+    The did is the stable identity of a device. Matching on the IP alone
+    would miss the signature as soon as the camera got a new address.
+    """
+    moved = (
+        "xiaomi://192.0.2.222?client_private=SECRET&client_public=SECRET"
+        "&device_public=SECRET&did=259917631&model=mijia.camera.v3"
+        "&sign=SIGNATURE&transport=udp"
+    )
+    log = _log_line(f"xiaomi: dial {moved}")
+    client = _client(log)
+
+    resolved, _ = await harvest(client, CAMERA)
+
+    assert resolved is not None
+    assert "sign=SIGNATURE" in resolved
+
+
+def test_the_resolved_url_follows_the_camera_to_its_new_ip() -> None:
+    """The signature belongs to a device, not to an address.
+
+    The source has to point at the address the camera has right now,
+    otherwise it keeps dialling an address that no longer exists.
+    """
+    moved = (
+        "xiaomi://192.0.2.222?client_private=SECRET&sign=SIGNATURE&transport=udp"
+    )
+    result = normalize_resolved(moved, CAMERA)
+    assert result.startswith("xiaomi://192.0.2.161?")
+    assert "sign=SIGNATURE" in result
+
+
+@pytest.mark.asyncio
+async def test_refresh_pulls_the_stream_when_no_signature_is_in_the_log() -> None:
+    """Without a pull nothing dials the camera, so nothing can be harvested.
+
+    That deadlock is what leaves a camera dark for hours with only a
+    vague symptom.
+    """
+    # An empty log: there is nothing to harvest yet.
+    client = _client("", sources=[cloud_source(CAMERA)])
+    camera = CameraTarget(
+        stream_name=CAMERA.stream_name,
+        did=CAMERA.did,
+        ip=CAMERA.ip,
+        model=CAMERA.model,
+        user_id=CAMERA.user_id,
+        transport=CAMERA.transport,
+        rtsp_base="rtsp://192.0.2.42:8554",
+    )
+
+    with patch(
+        "custom_components.xiaomi_go2rtc.signature.trigger_dial",
+        new=AsyncMock(return_value=None),
+    ) as dial:
+        with patch(
+            "custom_components.xiaomi_go2rtc.signature.asyncio.sleep",
+            new=AsyncMock(),
+        ):
+            await refresh_camera(client, camera)
+
+    dial.assert_called_once_with("rtsp://192.0.2.42:8554", CAMERA.stream_name)
+
+
+@pytest.mark.asyncio
+async def test_the_refresher_does_not_pull_when_the_signature_is_fresh() -> None:
+    """A fresh signature needs no dial, so no stream is pulled."""
+    log = _log_line(f"xiaomi: dial {SIGNED_URL}")
+    client = _client(log, sources=[SIGNED_URL, cloud_source(CAMERA)])
+    camera = CameraTarget(
+        stream_name=CAMERA.stream_name,
+        did=CAMERA.did,
+        ip=CAMERA.ip,
+        model=CAMERA.model,
+        user_id=CAMERA.user_id,
+        transport=CAMERA.transport,
+        rtsp_base="rtsp://192.0.2.42:8554",
+    )
+
+    with patch(
+        "custom_components.xiaomi_go2rtc.signature.trigger_dial",
+        new=AsyncMock(return_value=None),
+    ) as dial:
+        await refresh_camera(client, camera)
+
+    dial.assert_not_called()

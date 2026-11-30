@@ -35,6 +35,7 @@ from .const import (
     DEFAULT_REGION,
     DEFAULT_RTSP_URL,
     DOMAIN,
+    rtsp_url_for,
 )
 from .signature import CameraTarget, SignatureRefresher
 
@@ -65,7 +66,13 @@ class XiaomiGo2RtcCoordinator(DataUpdateCoordinator[list[dict[str, Any]]]):
         self.session = session
         self.go2rtc_url: str = self._value(CONF_GO2RTC_URL, "")
         self.region: str = self._value(CONF_REGION, DEFAULT_REGION)
-        self.rtsp_base_url: str = self._value(CONF_RTSP_URL, DEFAULT_RTSP_URL)
+        # The RTSP address is derived from the go2rtc address when it was
+        # not set on its own. Filling in both by hand is a chance to get
+        # them out of step, and a wrong RTSP address means the signature
+        # refresher cannot pull the stream.
+        self.rtsp_base_url: str = self._value(
+            CONF_RTSP_URL, ""
+        ) or rtsp_url_for(self.go2rtc_url)
         self.stream_prefix: str = self._value(CONF_STREAM_PREFIX, "xiaomi_cam")
         self.read_only: bool = bool(self._value(CONF_READ_ONLY, False))
         self.client = Go2RtcClient.create(self.go2rtc_url, session)
@@ -175,6 +182,7 @@ class XiaomiGo2RtcCoordinator(DataUpdateCoordinator[list[dict[str, Any]]]):
         cameras = await self._sync_streams(cloud_cameras)
         self.cameras = cameras
         self._sync_refresher(cameras)
+        await self._check_log_level()
         return cameras
 
     def _sync_refresher(self, cameras: list[dict[str, Any]]) -> None:
@@ -196,6 +204,7 @@ class XiaomiGo2RtcCoordinator(DataUpdateCoordinator[list[dict[str, Any]]]):
                 model=str(camera.get(ATTR_MODEL, "")),
                 user_id=self.user_id,
                 transport=self._transport_for(camera),
+                rtsp_base=self.rtsp_base_url,
             )
             for camera in cameras
             if camera.get(ATTR_STREAM_NAME) and camera.get(ATTR_DID)
@@ -206,6 +215,29 @@ class XiaomiGo2RtcCoordinator(DataUpdateCoordinator[list[dict[str, Any]]]):
             self.refresher.start()
         else:
             self.refresher.set_cameras(targets)
+
+    async def _check_log_level(self) -> None:
+        """Warn when the go2rtc log level makes harvesting impossible.
+
+        The signature refresher reads the resolved URL from the go2rtc log.
+        go2rtc only writes that URL when it logs at debug or trace. At info
+        there is nothing to harvest, and the camera silently stays dark
+        when the uplink is down - a failure with no visible cause.
+        """
+        try:
+            level = await self.client.get_log_level()
+        except Go2RtcError as err:
+            _LOGGER.debug("Cannot read the go2rtc log level: %s", err)
+            return
+        if level.lower() in ("debug", "trace"):
+            return
+        _LOGGER.warning(
+            "The go2rtc log level is %r. The Xiaomi signature can only be "
+            "harvested from the log at level debug or trace, so the camera "
+            "will stop working when the uplink is down. Set log.level to "
+            "debug in the go2rtc configuration.",
+            level or "(unset)",
+        )
 
     def _transport_for(self, camera: dict[str, Any]) -> str:
         """Return the transport a camera needs.

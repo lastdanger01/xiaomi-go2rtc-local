@@ -293,6 +293,22 @@ class Go2RtcClient:
         """Delete a stream."""
         await self._request("DELETE", "/api/streams", params={"src": name})
 
+    async def get_log_level(self) -> str:
+        """Return the log level of the go2rtc instance.
+
+        The signature refresher harvests the resolved URL from the go2rtc
+        log, and go2rtc only writes that URL when it logs at ``debug`` or
+        ``trace``. At ``info`` there is nothing to harvest, so the level
+        has to be known to tell the user why the camera stays dark.
+        """
+        config = await self.get_config()
+        log = config.get("log")
+        if isinstance(log, dict):
+            return str(log.get("level") or "")
+        if isinstance(log, str):
+            return log
+        return ""
+
     async def get_log(self) -> str:
         """Return the go2rtc log as text.
 

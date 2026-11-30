@@ -35,7 +35,8 @@ CONNECTION_SCHEMA = vol.Schema(
         vol.Required(CONF_REGION, default=DEFAULT_REGION): vol.In(
             {key: key for key in REGIONS}
         ),
-        vol.Optional(CONF_RTSP_URL, default=DEFAULT_RTSP_URL): str,
+        # Empty means the RTSP address is derived from the go2rtc address.
+        vol.Optional(CONF_RTSP_URL, default=""): str,
         vol.Optional(CONF_STREAM_PREFIX, default="xiaomi_cam"): str,
         vol.Optional(CONF_READ_ONLY, default=False): bool,
     }
