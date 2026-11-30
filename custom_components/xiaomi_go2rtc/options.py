@@ -8,6 +8,7 @@ and its go2rtc stream is left alone unless this integration created it.
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 import voluptuous as vol
@@ -28,6 +29,8 @@ from .const import (
     DEFAULT_RTSP_URL,
     REGIONS,
 )
+
+_LOGGER = logging.getLogger(__name__)
 
 CONNECTION_SCHEMA = vol.Schema(
     {
@@ -62,6 +65,41 @@ class XiaomiGo2RtcOptionsFlow(OptionsFlow):
         if key in self._entry.options:
             return self._entry.options[key]
         return self._entry.data.get(key, default)
+
+    def _sync_entry_address(self, user_input: dict[str, Any]) -> None:
+        """Move the entry to the go2rtc address the user just entered.
+
+        The options flow can only write the options. The data and the unique
+        id are left behind by it, and both hold the address the entry was
+        created with. A Home Assistant that was pointed at another go2rtc
+        would then keep claiming the old one, and the data of the entry
+        would still name a machine that is not there any more.
+
+        The unique id is the go2rtc address, so it follows the address. It is
+        only changed when it is still free, because Home Assistant logs an
+        error when two entries of one integration share a unique id.
+        """
+        address = user_input.get(CONF_GO2RTC_URL)
+        if not address or address == self._entry.data.get(CONF_GO2RTC_URL):
+            return
+
+        data = dict(self._entry.data)
+        data.update(user_input)
+        self.hass.config_entries.async_update_entry(self._entry, data=data)
+
+        if self._entry.unique_id == address:
+            return
+        taken = self.hass.config_entries.async_entry_for_domain_unique_id(
+            self._entry.domain, address
+        )
+        if taken is not None and taken.entry_id != self._entry.entry_id:
+            _LOGGER.warning(
+                "Not moving the unique id of %s to %s: it is already in use",
+                self._entry.title,
+                address,
+            )
+            return
+        self.hass.config_entries.async_update_entry(self._entry, unique_id=address)
 
     @property
     def read_only(self) -> bool:
@@ -134,6 +172,7 @@ class XiaomiGo2RtcOptionsFlow(OptionsFlow):
         if user_input is not None:
             data = dict(self._entry.options)
             data.update(user_input)
+            self._sync_entry_address(user_input)
             return self.async_create_entry(title="", data=data)
 
         current = {

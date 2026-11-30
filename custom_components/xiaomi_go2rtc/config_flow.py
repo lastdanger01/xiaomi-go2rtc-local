@@ -389,7 +389,22 @@ class XiaomiGo2RtcConfigFlow(ConfigFlow, domain=DOMAIN):
             else:
                 # The camera selection stays as it is: it is not part of this
                 # form, and dropping it would remove the cameras.
-                return self.async_update_reload_and_abort(entry, data=data)
+                #
+                # The unique id is the go2rtc address, so it follows the
+                # address. Without this the entry keeps the address it was
+                # created with, and a Home Assistant that was moved to
+                # another go2rtc still claims the old one.
+                #
+                # The options follow too. The options win over the data, so
+                # leaving them behind would keep the old go2rtc in charge.
+                options = dict(entry.options)
+                options.update(user_input)
+                return self.async_update_reload_and_abort(
+                    entry,
+                    data=data,
+                    options=options,
+                    unique_id=str(data[CONF_GO2RTC_URL]),
+                )
 
         current = {
             CONF_GO2RTC_URL: entry.data.get(CONF_GO2RTC_URL, DEFAULT_GO2RTC_URL),

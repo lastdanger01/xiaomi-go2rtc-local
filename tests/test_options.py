@@ -192,3 +192,68 @@ async def test_the_connection_settings_can_be_changed(
 
     assert result["type"] is data_entry_flow.FlowResultType.CREATE_ENTRY
     assert result["data"][CONF_GO2RTC_URL] == "http://192.0.2.99:1984"
+
+
+async def test_the_address_change_moves_the_entry_data_and_unique_id(
+    hass: HomeAssistant, config_entry: MockConfigEntry
+) -> None:
+    """Pointing the entry at another go2rtc moves the data and the unique id.
+
+    The options flow can only write the options. When it leaves the data
+    and the unique id behind, the entry keeps claiming the go2rtc it was
+    created with, and the data still names a machine that is not there any
+    more.
+    """
+    result = await _start(hass, config_entry)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {"next_step_id": "connection"}
+    )
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        {
+            CONF_GO2RTC_URL: "http://192.0.2.99:1984",
+            CONF_REGION: "cn",
+            "rtsp_url": "",
+            "stream_prefix": "xiaomi_cam",
+        },
+    )
+
+    assert result["type"] is data_entry_flow.FlowResultType.CREATE_ENTRY
+
+    entry = hass.config_entries.async_get_entry(config_entry.entry_id)
+    assert entry is not None
+    assert entry.data[CONF_GO2RTC_URL] == "http://192.0.2.99:1984"
+    assert entry.unique_id == "http://192.0.2.99:1984"
+
+
+async def test_the_unique_id_is_not_moved_when_it_is_already_in_use(
+    hass: HomeAssistant, config_entry: MockConfigEntry
+) -> None:
+    """A taken unique id is left alone instead of breaking the other entry."""
+    other = MockConfigEntry(
+        domain=DOMAIN,
+        data={CONF_GO2RTC_URL: "http://192.0.2.99:1984", CONF_REGION: "cn"},
+        options={},
+        unique_id="http://192.0.2.99:1984",
+    )
+    other.add_to_hass(hass)
+
+    result = await _start(hass, config_entry)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], {"next_step_id": "connection"}
+    )
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        {
+            CONF_GO2RTC_URL: "http://192.0.2.99:1984",
+            CONF_REGION: "cn",
+            "rtsp_url": "",
+            "stream_prefix": "xiaomi_cam",
+        },
+    )
+
+    assert result["type"] is data_entry_flow.FlowResultType.CREATE_ENTRY
+
+    entry = hass.config_entries.async_get_entry(config_entry.entry_id)
+    assert entry is not None
+    assert entry.unique_id == "http://192.0.2.42:1984"

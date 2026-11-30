@@ -284,3 +284,69 @@ async def test_the_cameras_step_offers_every_camera(
     field = next(key for key in schema if str(key) == CONF_CAMERAS)
     # the value behind the key is the multi_select marker, it carries the options
     assert set(schema[field].options) == {CAMERA_URL, OTHER_CAMERA_URL}
+
+
+async def test_the_reconfigure_step_moves_the_entry_to_another_go2rtc(
+    hass: HomeAssistant,
+) -> None:
+    """Reconfiguring moves the data, the options and the unique id.
+
+    The unique id is the go2rtc address, so it has to follow it. Otherwise a
+    Home Assistant that was pointed at another go2rtc keeps claiming the
+    old one, and the options - which win over the data - keep the old
+    go2rtc in charge.
+    """
+    from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+    entry = MockConfigEntry(
+        domain=DOMAIN,
+        data={
+            CONF_GO2RTC_URL: "http://192.0.2.42:1984",
+            CONF_REGION: "cn",
+            "rtsp_url": "rtsp://192.0.2.42:8554",
+            "stream_prefix": "xiaomi_cam",
+            CONF_CAMERAS: [{"did": "2000000002", "url": CAMERA_URL}],
+        },
+        options={
+            CONF_GO2RTC_URL: "http://192.0.2.42:1984",
+            CONF_REGION: "cn",
+            "rtsp_url": "rtsp://192.0.2.42:8554",
+            "stream_prefix": "xiaomi_cam",
+            CONF_CAMERAS: [{"did": "2000000002", "url": CAMERA_URL}],
+        },
+        unique_id="http://192.0.2.42:1984",
+    )
+    entry.add_to_hass(hass)
+
+    routes = {"GET /api": {"version": "1.9.15"}}
+
+    with patch(
+        "custom_components.xiaomi_go2rtc.api.Go2RtcClient._request_text",
+        _fake_request(routes),
+    ):
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={
+                "source": config_entries.SOURCE_RECONFIGURE,
+                "entry_id": entry.entry_id,
+            },
+        )
+        assert result["step_id"] == "reconfigure"
+
+        result = await hass.config_entries.flow.async_configure(
+            result["flow_id"],
+            {
+                CONF_GO2RTC_URL: "http://192.0.2.99:1984",
+                CONF_REGION: "cn",
+                "rtsp_url": "rtsp://192.0.2.99:8554",
+                "stream_prefix": "xiaomi_cam",
+            },
+        )
+
+    assert result["type"] is data_entry_flow.FlowResultType.ABORT
+
+    moved = hass.config_entries.async_get_entry(entry.entry_id)
+    assert moved is not None
+    assert moved.data[CONF_GO2RTC_URL] == "http://192.0.2.99:1984"
+    assert moved.options[CONF_GO2RTC_URL] == "http://192.0.2.99:1984"
+    assert moved.unique_id == "http://192.0.2.99:1984"
