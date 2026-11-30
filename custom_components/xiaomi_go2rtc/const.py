@@ -124,6 +124,16 @@ SNAPSHOT_MAX_AGE_SECONDS: Final = 120
 # How long the background task waits for a keyframe of a stingy camera.
 SNAPSHOT_TIMEOUT_SECONDS: Final = 90
 
+# How long a request from Home Assistant may wait for a picture.
+#
+# Home Assistant gives a camera ten seconds and no more (its
+# CAMERA_IMAGE_TIMEOUT). A request that waits longer than that is cut off
+# by Home Assistant anyway, and the wait blocks the request for nothing.
+# The request therefore gets a shorter deadline than the background task:
+# when there is no stored picture yet, it asks go2rtc for one and lets go
+# before Home Assistant gives up.
+SNAPSHOT_REQUEST_TIMEOUT_SECONDS: Final = 8
+
 # How long go2rtc keeps its own copy of the last keyframe of a stream.
 #
 # go2rtc can hand out the keyframe it has already instead of waiting for

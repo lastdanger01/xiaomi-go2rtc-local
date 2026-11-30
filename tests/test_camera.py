@@ -271,6 +271,46 @@ async def test_a_stored_picture_is_handed_out(
     assert get_frame.call_count == calls_after_snapshot
 
 
+async def test_a_request_does_not_wait_longer_than_home_assistant(
+    hass: HomeAssistant, config_entry: MockConfigEntry
+) -> None:
+    """A request from Home Assistant gives up before Home Assistant does.
+
+    Home Assistant cuts a camera off after ten seconds. A request that
+    waits longer is cut off anyway, and the wait only blocks the request
+    for nothing. The request therefore uses a shorter deadline than the
+    background task, which is the one that waits patiently.
+    """
+    from custom_components.xiaomi_go2rtc.const import (
+        SNAPSHOT_REQUEST_TIMEOUT_SECONDS,
+        SNAPSHOT_TIMEOUT_SECONDS,
+    )
+
+    assert SNAPSHOT_REQUEST_TIMEOUT_SECONDS < 10
+    assert SNAPSHOT_REQUEST_TIMEOUT_SECONDS < SNAPSHOT_TIMEOUT_SECONDS
+
+    coordinator = await _setup(hass, config_entry)
+
+    registry = er.async_get(hass)
+    entity_id = er.async_entries_for_config_entry(registry, config_entry.entry_id)[
+        0
+    ].entity_id
+
+    camera = hass.data["camera"].get_entity(entity_id)
+    assert camera is not None
+
+    with patch.object(
+        coordinator.client, "get_frame", return_value=b"JPEGDATA"
+    ) as get_frame:
+        # No stored picture yet, so the request takes one itself.
+        await camera.async_camera_image()
+
+    assert get_frame.call_count == 1
+    assert (
+        get_frame.call_args.kwargs["timeout"] == SNAPSHOT_REQUEST_TIMEOUT_SECONDS
+    )
+
+
 async def test_a_slow_camera_does_not_hold_up_the_other_cameras(
     hass: HomeAssistant, config_entry: MockConfigEntry
 ) -> None:

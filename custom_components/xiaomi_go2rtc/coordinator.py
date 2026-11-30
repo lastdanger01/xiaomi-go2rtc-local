@@ -41,6 +41,7 @@ from .const import (
     SNAPSHOT_CACHE,
     SNAPSHOT_INTERVAL_SECONDS,
     SNAPSHOT_MAX_AGE_SECONDS,
+    SNAPSHOT_REQUEST_TIMEOUT_SECONDS,
     SNAPSHOT_TIMEOUT_SECONDS,
     rtsp_url_for,
 )
@@ -174,15 +175,19 @@ class XiaomiGo2RtcCoordinator(DataUpdateCoordinator[list[dict[str, Any]]]):
         every few seconds, and sometimes only every half minute. Asking on
         demand therefore fails far too often on such a camera.
 
-        When there is no fresh picture yet, one is taken on the spot, with a
-        timeout that fits the camera. The caller waits for it, but the caller
-        is the background task, not Home Assistant.
+        When there is no fresh picture yet, one is taken on the spot. That
+        wait is bounded by the deadline of Home Assistant: a request that
+        waits longer is cut off by Home Assistant anyway, and the wait would
+        only block the request for nothing. The background task is the one
+        that waits patiently for a stingy camera.
         """
         cached = self._cached_snapshot(stream_name)
         if cached is not None:
             return cached
 
-        return await self._take_snapshot(stream_name)
+        return await self._take_snapshot(
+            stream_name, timeout=SNAPSHOT_REQUEST_TIMEOUT_SECONDS
+        )
 
     def _cached_snapshot(self, stream_name: str) -> bytes | None:
         """Return the stored picture of a stream, when it is still fresh."""
@@ -194,17 +199,24 @@ class XiaomiGo2RtcCoordinator(DataUpdateCoordinator[list[dict[str, Any]]]):
             return None
         return data
 
-    async def _take_snapshot(self, stream_name: str) -> bytes | None:
+    async def _take_snapshot(
+        self,
+        stream_name: str,
+        timeout: int = SNAPSHOT_TIMEOUT_SECONDS,
+    ) -> bytes | None:
         """Take a picture of a stream and store it.
 
         go2rtc is asked to keep its own copy of the keyframe for a moment.
         That way a request that arrives while the background task is
         waiting for the next keyframe is answered at once instead of
         waiting for a keyframe of its own.
+
+        The timeout differs per caller. The background task waits patiently
+        for a stingy camera, a request from Home Assistant does not.
         """
         data = await self.client.get_frame(
             stream_name,
-            timeout=SNAPSHOT_TIMEOUT_SECONDS,
+            timeout=timeout,
             cache=SNAPSHOT_CACHE,
         )
         if data:
