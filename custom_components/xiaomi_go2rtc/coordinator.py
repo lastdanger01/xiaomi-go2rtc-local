@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import suppress
 import logging
+import time
 from typing import Any
 
 from aiohttp import ClientSession
@@ -37,6 +38,9 @@ from .const import (
     DEFAULT_REGION,
     DEFAULT_RTSP_URL,
     DOMAIN,
+    SNAPSHOT_INTERVAL_SECONDS,
+    SNAPSHOT_MAX_AGE_SECONDS,
+    SNAPSHOT_TIMEOUT_SECONDS,
     rtsp_url_for,
 )
 from .signature import CameraTarget, SignatureRefresher, put_stream
@@ -94,6 +98,10 @@ class XiaomiGo2RtcCoordinator(DataUpdateCoordinator[list[dict[str, Any]]]):
         # this integration owns the direct connection to the camera.
         self.refresher: SignatureRefresher | None = None
         self.user_id: str = ""
+        # The pictures of the cameras, taken in the background.
+        self.snapshots: dict[str, tuple[float, bytes]] = {}
+        self.snapshot_task: asyncio.Task | None = None
+        self.snapshot_stop = asyncio.Event()
 
     # --- entry values --------------------------------------------------------
 
@@ -156,8 +164,119 @@ class XiaomiGo2RtcCoordinator(DataUpdateCoordinator[list[dict[str, Any]]]):
         return f"{base}/api/ws?src={stream_name}"
 
     async def get_frame(self, stream_name: str) -> bytes | None:
-        """Return a JPEG snapshot of a stream."""
-        return await self.client.get_frame(stream_name)
+        """Return a JPEG snapshot of a stream.
+
+        The picture comes from the background snapshot task when there is a
+        fresh one. Home Assistant asks a camera for a snapshot with a hard
+        timeout of ten seconds, and go2rtc answers such a request with the
+        next keyframe of the stream. A Xiaomi camera sends a keyframe only
+        every few seconds, and sometimes only every half minute. Asking on
+        demand therefore fails far too often on such a camera.
+
+        When there is no fresh picture yet, one is taken on the spot, with a
+        timeout that fits the camera. The caller waits for it, but the caller
+        is the background task, not Home Assistant.
+        """
+        cached = self._cached_snapshot(stream_name)
+        if cached is not None:
+            return cached
+
+        return await self._take_snapshot(stream_name)
+
+    def _cached_snapshot(self, stream_name: str) -> bytes | None:
+        """Return the stored picture of a stream, when it is still fresh."""
+        entry = self.snapshots.get(stream_name)
+        if entry is None:
+            return None
+        taken, data = entry
+        if time.monotonic() - taken > SNAPSHOT_MAX_AGE_SECONDS:
+            return None
+        return data
+
+    async def _take_snapshot(self, stream_name: str) -> bytes | None:
+        """Take a picture of a stream and store it."""
+        data = await self.client.get_frame(
+            stream_name, timeout=SNAPSHOT_TIMEOUT_SECONDS
+        )
+        if data:
+            self.snapshots[stream_name] = (time.monotonic(), data)
+        return data
+
+    async def _snapshot_loop(self) -> None:
+        """Keep a fresh picture of every camera.
+
+        Every camera gets a task of its own, so that one camera that does
+        not answer cannot hold up the others. A camera that is unreachable
+        would otherwise keep the whole loop waiting for its timeout, and the
+        pictures of the other cameras would go stale.
+
+        A Xiaomi camera accepts a single direct session, but that limit is
+        per camera: two different cameras do not compete with each other.
+        """
+        tasks: dict[str, asyncio.Task] = {}
+        try:
+            while not self.snapshot_stop.is_set():
+                wanted = {
+                    str(camera.get(ATTR_STREAM_NAME, ""))
+                    for camera in list(self.cameras)
+                }
+                wanted.discard("")
+
+                for stream_name in wanted - set(tasks):
+                    tasks[stream_name] = asyncio.create_task(
+                        self._snapshot_camera(stream_name)
+                    )
+                for stream_name in set(tasks) - wanted:
+                    tasks.pop(stream_name).cancel()
+
+                try:
+                    await asyncio.wait_for(
+                        self.snapshot_stop.wait(),
+                        timeout=SNAPSHOT_INTERVAL_SECONDS,
+                    )
+                except asyncio.TimeoutError:
+                    continue
+        finally:
+            for task in tasks.values():
+                task.cancel()
+
+    async def _snapshot_camera(self, stream_name: str) -> None:
+        """Keep the picture of one camera fresh.
+
+        The picture is taken over and over, because a Xiaomi camera sends a
+        keyframe only every few seconds and sometimes only every half
+        minute. A failure is not fatal here: the next round tries again.
+        """
+        while not self.snapshot_stop.is_set():
+            try:
+                await self._take_snapshot(stream_name)
+            except Exception as err:  # noqa: BLE001
+                _LOGGER.debug(
+                    "Cannot take a snapshot of %s: %s", stream_name, err
+                )
+            try:
+                await asyncio.wait_for(
+                    self.snapshot_stop.wait(),
+                    timeout=SNAPSHOT_INTERVAL_SECONDS,
+                )
+            except asyncio.TimeoutError:
+                continue
+
+    def _start_snapshots(self) -> None:
+        """Start the background snapshot task."""
+        if self.snapshot_task is not None:
+            return
+        self.snapshot_stop.clear()
+        self.snapshot_task = asyncio.create_task(self._snapshot_loop())
+
+    async def _stop_snapshots(self) -> None:
+        """Stop the background snapshot task."""
+        self.snapshot_stop.set()
+        if self.snapshot_task is not None:
+            self.snapshot_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await self.snapshot_task
+            self.snapshot_task = None
 
     async def _async_update_data(self) -> list[dict[str, Any]]:
         """Refresh the camera list and the go2rtc streams."""
@@ -190,6 +309,7 @@ class XiaomiGo2RtcCoordinator(DataUpdateCoordinator[list[dict[str, Any]]]):
         cameras = await self._sync_streams(cloud_cameras)
         self.cameras = cameras
         self._sync_refresher(cameras)
+        self._start_snapshots()
         await self._check_log_level()
         return cameras
 
@@ -293,6 +413,10 @@ class XiaomiGo2RtcCoordinator(DataUpdateCoordinator[list[dict[str, Any]]]):
 
         cameras = [_read_only_camera(stream) for stream in streams]
         self.cameras = cameras
+        # The pictures are taken from the go2rtc that serves the streams, so
+        # this is safe in read only mode too: the camera is not dialled, only
+        # the stream that already exists is read.
+        self._start_snapshots()
         return cameras
 
     async def _sync_streams(
@@ -314,7 +438,10 @@ class XiaomiGo2RtcCoordinator(DataUpdateCoordinator[list[dict[str, Any]]]):
             raise UpdateFailed(f"cannot read the go2rtc config: {err}") from err
 
         existing = config.get("streams") or {}
-        by_did = _streams_by_did(existing)
+        # This integration owns these streams, so it has to look at the
+        # native stream of a camera. The transcoded stream always reports
+        # H.264, and that would hide the codec the camera really speaks.
+        by_did = _streams_by_did(existing, prefer_transcode=False)
 
         cameras: list[dict[str, Any]] = []
         for camera in cloud_cameras:
@@ -479,6 +606,7 @@ class XiaomiGo2RtcCoordinator(DataUpdateCoordinator[list[dict[str, Any]]]):
         for task in list(self.ws_tasks):
             task.cancel()
         self.ws_tasks.clear()
+        await self._stop_snapshots()
         if self.refresher is not None:
             await self.refresher.stop()
             self.refresher = None
@@ -527,7 +655,9 @@ def _read_only_camera(stream: XiaomiStream) -> dict[str, Any]:
     }
 
 
-def _streams_by_did(streams: dict[str, Any]) -> dict[str, str]:
+def _streams_by_did(
+    streams: dict[str, Any], prefer_transcode: bool = True
+) -> dict[str, str]:
     """Map every did that appears in a source to the stream that serves it.
 
     A camera that go2rtc already knows is found this way, whatever the stream
@@ -537,6 +667,16 @@ def _streams_by_did(streams: dict[str, Any]) -> dict[str, str]:
     When go2rtc also serves a transcoded version of a camera, that one wins.
     A camera that speaks H.265 cannot be shown in a browser, and the
     transcoded stream is the one that works there.
+
+    That preference only makes sense when the transcoded stream is read as it
+    is. A Home Assistant that builds its own streams has to probe the
+    **native** stream first: only the native stream carries the codec the
+    camera really speaks. Probing the transcoded stream always reports H.264,
+    which hides the fact that no transcoding is needed at all. A camera that
+    speaks H.264 natively would then be pointed at a transcoded stream that
+    may not even produce a picture, while its own native stream sits right
+    there working. So the caller that owns the streams asks for the native
+    one.
     """
     base: dict[str, str] = {}
     for name, sources in streams.items():
@@ -546,6 +686,9 @@ def _streams_by_did(streams: dict[str, Any]) -> dict[str, str]:
             did = query_value(source, "did")
             if did and did not in base:
                 base[did] = name
+
+    if not prefer_transcode:
+        return base
 
     # A transcoding stream reads from the stream it transcodes. That makes it
     # a better choice for a browser than the original.

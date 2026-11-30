@@ -103,3 +103,23 @@ ATTR_VIDEO_CODEC: Final = "video_codec"
 
 # The stream that transcodes the camera to a codec a browser can show.
 ATTR_TRANSCODE_STREAM: Final = "transcode_stream"
+
+# Home Assistant asks a camera for a snapshot with a hard timeout of ten
+# seconds. go2rtc answers such a request with the next **keyframe** of the
+# stream, and a Xiaomi camera sends a keyframe only every few seconds - or
+# every half minute, when it decides to be stingy. A snapshot that is taken
+# on request therefore fails far too often on such a camera.
+#
+# The integration keeps a picture of every camera instead, taken in the
+# background with a patient timeout, and hands that picture out. The picture
+# is at most one keyframe interval old, which for a security camera is the
+# difference between a picture and a black box.
+SNAPSHOT_INTERVAL_SECONDS: Final = 15
+
+# How long a stored picture is still handed out. A picture that is older
+# than this is not a picture of the camera any more, so it is thrown away
+# and a new one is taken.
+SNAPSHOT_MAX_AGE_SECONDS: Final = 120
+
+# How long the background task waits for a keyframe of a stingy camera.
+SNAPSHOT_TIMEOUT_SECONDS: Final = 90

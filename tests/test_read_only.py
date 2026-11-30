@@ -453,6 +453,32 @@ async def test_the_transcoded_stream_wins_over_the_original() -> None:
     assert by_did["2000000003"] == "xiaomi_cam161"
 
 
+def test_the_native_stream_wins_when_the_caller_owns_the_streams() -> None:
+    """A caller that builds its own streams has to look at the native stream.
+
+    The transcoded stream always reports H.264, so probing it hides the
+    codec the camera really speaks. A camera that speaks H.264 natively would
+    then be pointed at a transcoded stream that may not even produce a
+    picture, while its own native stream sits there working.
+    """
+    from custom_components.xiaomi_go2rtc.coordinator import _streams_by_did
+
+    streams = {
+        "xiaomi_cam158": [
+            "xiaomi://1000000001:cn@192.0.2.158?did=2000000002",
+        ],
+        "xiaomi_cam158_h264": [
+            "ffmpeg:rtsp://127.0.0.1:8554/xiaomi_cam158#video=h264#audio=aac"
+        ],
+        "xiaomi_cam161": [
+            "xiaomi://1000000001:cn@192.0.2.161?did=2000000003",
+        ],
+    }
+    by_did = _streams_by_did(streams, prefer_transcode=False)
+    assert by_did["2000000002"] == "xiaomi_cam158"
+    assert by_did["2000000003"] == "xiaomi_cam161"
+
+
 async def test_the_transcoded_stream_wins_in_read_only_mode() -> None:
     """Read only mode also prefers the transcoded stream."""
     from custom_components.xiaomi_go2rtc.api import Go2RtcClient

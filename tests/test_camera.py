@@ -232,7 +232,85 @@ async def test_the_camera_image_comes_from_go2rtc(
         image = await camera.async_camera_image()
 
     assert image == b"JPEGDATA"
-    get_frame.assert_called_once_with("xiaomi_cam2000000003")
+    assert get_frame.call_count == 1
+    assert get_frame.call_args.args[0] == "xiaomi_cam2000000003"
+
+
+async def test_a_stored_picture_is_handed_out(
+    hass: HomeAssistant, config_entry: MockConfigEntry
+) -> None:
+    """A picture taken in the background is used instead of a new one.
+
+    Home Assistant asks for a snapshot with a hard timeout of ten seconds,
+    and go2rtc answers with the next keyframe. A Xiaomi camera sends a
+    keyframe only every few seconds, and sometimes every half minute, so
+    asking on demand fails far too often. The picture that the background
+    task took is therefore used when there is one.
+    """
+    coordinator = await _setup(hass, config_entry)
+
+    registry = er.async_get(hass)
+    entity_id = er.async_entries_for_config_entry(registry, config_entry.entry_id)[
+        0
+    ].entity_id
+
+    camera = hass.data["camera"].get_entity(entity_id)
+    assert camera is not None
+
+    with patch.object(
+        coordinator.client, "get_frame", return_value=b"JPEGDATA"
+    ) as get_frame:
+        # The background task took a picture already.
+        await coordinator._take_snapshot("xiaomi_cam2000000003")
+        calls_after_snapshot = get_frame.call_count
+
+        image = await camera.async_camera_image()
+
+    assert image == b"JPEGDATA"
+    # The stored picture was handed out, so no second request was made.
+    assert get_frame.call_count == calls_after_snapshot
+
+
+async def test_a_slow_camera_does_not_hold_up_the_other_cameras(
+    hass: HomeAssistant, config_entry: MockConfigEntry
+) -> None:
+    """One camera that does not answer must not block the others.
+
+    Every camera gets a task of its own. A camera that never answers would
+    otherwise keep the whole loop waiting for its timeout, and the pictures
+    of the other cameras would go stale.
+    """
+    import asyncio
+
+    coordinator = await _setup(hass, config_entry)
+
+    slow = "xiaomi_cam2000000004"
+    fast = "xiaomi_cam2000000003"
+    coordinator.cameras = [
+        {ATTR_STREAM_NAME: slow},
+        {ATTR_STREAM_NAME: fast},
+    ]
+
+    async def _get_frame(stream_name: str, timeout: int = 10) -> bytes:
+        """Answer fast for one camera and never for the other."""
+        if stream_name == slow:
+            await asyncio.sleep(3600)
+        return b"JPEGDATA"
+
+    with patch.object(coordinator.client, "get_frame", side_effect=_get_frame):
+        coordinator._start_snapshots()
+        try:
+            # Wait for the fast camera to have a picture.
+            async with asyncio.timeout(5):
+                while fast not in coordinator.snapshots:
+                    await asyncio.sleep(0.05)
+        finally:
+            await coordinator._stop_snapshots()
+
+    assert fast in coordinator.snapshots
+    assert coordinator.snapshots[fast][1] == b"JPEGDATA"
+    # The camera that never answers has no picture, but the other one does.
+    assert slow not in coordinator.snapshots
 
 
 async def test_the_camera_implements_webrtc_natively(
