@@ -123,3 +123,12 @@ SNAPSHOT_MAX_AGE_SECONDS: Final = 120
 
 # How long the background task waits for a keyframe of a stingy camera.
 SNAPSHOT_TIMEOUT_SECONDS: Final = 90
+
+# How long go2rtc keeps its own copy of the last keyframe of a stream.
+#
+# go2rtc can hand out the keyframe it has already instead of waiting for
+# the next one, which turns a request for a picture into an instant answer.
+# The duration is deliberately shorter than the polling interval: the
+# background task has to get a fresh picture every round, and a cached
+# picture would keep refreshing its own lifetime and never be replaced.
+SNAPSHOT_CACHE: Final = "10s"

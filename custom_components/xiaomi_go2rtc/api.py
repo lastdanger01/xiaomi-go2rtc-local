@@ -396,7 +396,12 @@ class Go2RtcClient:
         """
         return await self._request_text("GET", "/api/log")
 
-    async def get_frame(self, name: str, timeout: int = API_TIMEOUT) -> bytes | None:
+    async def get_frame(
+        self,
+        name: str,
+        timeout: int = API_TIMEOUT,
+        cache: str | None = None,
+    ) -> bytes | None:
         """Return a JPEG snapshot of a stream, or None when there is no picture.
 
         The timeout is a parameter because the wait depends on the camera.
@@ -404,12 +409,22 @@ class Go2RtcClient:
         camera sends a keyframe only every few seconds - or every half
         minute, when it decides to be stingy. A caller that has time waits
         longer; a caller that must answer quickly does not.
+
+        The cache parameter is passed on to go2rtc. go2rtc keeps the last
+        keyframe of a stream and hands it out again while it is young, so
+        the second request for the same camera is answered instantly
+        instead of waiting for the next keyframe. The background task uses
+        it to keep that cache warm.
         """
+        params: dict[str, str] = {"src": name}
+        if cache:
+            params["cache"] = cache
+
         client_timeout = aiohttp.ClientTimeout(total=timeout)
         try:
             async with self.session.get(
                 self._url("/api/frame.jpeg"),
-                params={"src": name},
+                params=params,
                 timeout=client_timeout,
             ) as resp:
                 if resp.status != 200:

@@ -291,7 +291,9 @@ async def test_a_slow_camera_does_not_hold_up_the_other_cameras(
         {ATTR_STREAM_NAME: fast},
     ]
 
-    async def _get_frame(stream_name: str, timeout: int = 10) -> bytes:
+    async def _get_frame(
+        stream_name: str, timeout: int = 10, cache: str | None = None
+    ) -> bytes:
         """Answer fast for one camera and never for the other."""
         if stream_name == slow:
             await asyncio.sleep(3600)

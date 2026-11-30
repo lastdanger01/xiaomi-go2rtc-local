@@ -38,6 +38,7 @@ from .const import (
     DEFAULT_REGION,
     DEFAULT_RTSP_URL,
     DOMAIN,
+    SNAPSHOT_CACHE,
     SNAPSHOT_INTERVAL_SECONDS,
     SNAPSHOT_MAX_AGE_SECONDS,
     SNAPSHOT_TIMEOUT_SECONDS,
@@ -194,9 +195,17 @@ class XiaomiGo2RtcCoordinator(DataUpdateCoordinator[list[dict[str, Any]]]):
         return data
 
     async def _take_snapshot(self, stream_name: str) -> bytes | None:
-        """Take a picture of a stream and store it."""
+        """Take a picture of a stream and store it.
+
+        go2rtc is asked to keep its own copy of the keyframe for a moment.
+        That way a request that arrives while the background task is
+        waiting for the next keyframe is answered at once instead of
+        waiting for a keyframe of its own.
+        """
         data = await self.client.get_frame(
-            stream_name, timeout=SNAPSHOT_TIMEOUT_SECONDS
+            stream_name,
+            timeout=SNAPSHOT_TIMEOUT_SECONDS,
+            cache=SNAPSHOT_CACHE,
         )
         if data:
             self.snapshots[stream_name] = (time.monotonic(), data)
