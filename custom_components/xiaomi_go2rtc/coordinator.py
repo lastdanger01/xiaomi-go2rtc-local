@@ -24,6 +24,7 @@ from .const import (
     ATTR_DID,
     ATTR_MAC,
     ATTR_MODEL,
+    ATTR_NATIVE_STREAM_NAME,
     ATTR_STREAM_NAME,
     ATTR_TRANSPORT,
     ATTR_TRANSCODE_STREAM,
@@ -347,7 +348,17 @@ class XiaomiGo2RtcCoordinator(DataUpdateCoordinator[list[dict[str, Any]]]):
 
         targets = [
             CameraTarget(
-                stream_name=str(camera.get(ATTR_STREAM_NAME, "")),
+                # The signature belongs to the stream that dials the camera
+                # directly. A transcoded stream is an alias that reads the
+                # native stream over RTSP, so a signature written into the
+                # alias would make a second stream dial the same camera.
+                # A Xiaomi camera accepts one direct session, and two
+                # streams fighting over that session is what made the
+                # picture come and go.
+                stream_name=str(
+                    camera.get(ATTR_NATIVE_STREAM_NAME)
+                    or camera.get(ATTR_STREAM_NAME, "")
+                ),
                 did=str(camera.get(ATTR_DID, "")),
                 ip=str(camera.get(ATTR_CAMERA_IP, "")),
                 model=str(camera.get(ATTR_MODEL, "")),
@@ -541,7 +552,10 @@ class XiaomiGo2RtcCoordinator(DataUpdateCoordinator[list[dict[str, Any]]]):
                 self.created_streams.add(target)
 
             # The entity points at the transcoded stream, because that is
-            # the one a browser can show.
+            # the one a browser can show. The native stream is remembered
+            # separately: that is the stream that holds the direct session
+            # with the camera, so that is the one the signature belongs to.
+            camera[ATTR_NATIVE_STREAM_NAME] = stream_name
             camera[ATTR_STREAM_NAME] = target
             camera[ATTR_VIDEO_CODEC] = codec
             camera[ATTR_TRANSCODE_STREAM] = target

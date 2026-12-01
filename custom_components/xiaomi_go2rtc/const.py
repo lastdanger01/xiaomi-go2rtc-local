@@ -104,6 +104,16 @@ ATTR_VIDEO_CODEC: Final = "video_codec"
 # The stream that transcodes the camera to a codec a browser can show.
 ATTR_TRANSCODE_STREAM: Final = "transcode_stream"
 
+# The stream that dials the camera directly.
+#
+# The entity can point at a transcoded stream instead, but a transcoded
+# stream is only an alias: it reads the native stream over RTSP. The
+# signature belongs to the native stream, because that is the one that
+# holds the direct session with the camera. A Xiaomi camera accepts a
+# single direct session, so a signature written into the alias would make
+# two streams dial the same camera and fight over that one session.
+ATTR_NATIVE_STREAM_NAME: Final = "native_stream_name"
+
 # Home Assistant asks a camera for a snapshot with a hard timeout of ten
 # seconds. go2rtc answers such a request with the next **keyframe** of the
 # stream, and a Xiaomi camera sends a keyframe only every few seconds - or

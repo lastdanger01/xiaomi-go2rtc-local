@@ -262,6 +262,33 @@ async def test_the_resolved_signature_is_written_back(
     assert any("1000000001" in source for source in sources[1:])
 
 
+async def test_the_signature_is_not_written_into_the_transcoding_stream(
+    hass: HomeAssistant, config_entry: MockConfigEntry, written: dict[str, Any]
+) -> None:
+    """The signature belongs to the native stream, not to the alias.
+
+    A transcoding stream is an alias: it reads the native stream over
+    RTSP. A Xiaomi camera accepts a single direct session, so a direct
+    source written into the alias makes a second stream dial the same
+    camera. The two streams then fight over that one session, and the
+    picture comes and goes.
+    """
+    await _setup(hass, config_entry)
+
+    for name, sources in written["streams"]:
+        if name != "xiaomi_cam158_h264":
+            continue
+        for source in sources:
+            assert not source.startswith("xiaomi://"), (
+                f"a direct source was written into the transcoding stream: {source}"
+            )
+
+    # The native stream is the one that holds the direct session, so the
+    # signature goes there.
+    native = [item for item in written["streams"] if item[0] == "xiaomi_cam158"]
+    assert native, "nothing was written to the native stream"
+
+
 async def test_a_camera_that_speaks_h264_is_left_alone(
     hass: HomeAssistant,
     written: dict[str, Any],
