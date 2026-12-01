@@ -18,6 +18,7 @@ import yaml
 
 from .const import (
     API_TIMEOUT,
+    PROBE_TIMEOUT,
     LOGIN_ERROR_CAPTCHA,
     LOGIN_ERROR_VERIFY_EMAIL,
     LOGIN_ERROR_VERIFY_PHONE,
@@ -141,21 +142,30 @@ class Go2RtcClient:
         *,
         params: dict[str, Any] | None = None,
         data: dict[str, Any] | None = None,
+        timeout: float = API_TIMEOUT,
     ) -> str:
         """Perform an API request and return the raw body.
 
         This is the only place where the network is touched. The body is
         returned as it came in, because go2rtc answers some endpoints with
         YAML and others with JSON.
+
+        The timeout can be given per call. A probe of a camera that does
+        not answer takes go2rtc about twenty seconds before it gives up,
+        so the client has to wait longer than that. A client that gives
+        up first cancels the request, and a cancelled request is not an
+        error the caller can handle: it tears down whatever was waiting
+        for it. The camera that is not answering must not be able to
+        break the whole integration.
         """
-        timeout = aiohttp.ClientTimeout(total=API_TIMEOUT)
+        client_timeout = aiohttp.ClientTimeout(total=timeout)
         try:
             async with self.session.request(
                 method,
                 self._url(path),
                 params=params,
                 data=data,
-                timeout=timeout,
+                timeout=client_timeout,
             ) as resp:
                 body = await resp.text()
                 if resp.status >= 400:
@@ -215,6 +225,62 @@ class Go2RtcClient:
         if not isinstance(result, dict):
             raise Go2RtcError("unexpected response from go2rtc")
         return result
+
+    async def stream_bytes(self, name: str) -> int:
+        """Return how many bytes the stream has received so far.
+
+        A producer that exists is not enough. A Xiaomi camera accepts a
+        single session, so a new producer that competes with the one a
+        preload already holds is torn down a few seconds later. The byte
+        counter shows whether the stream is still receiving, which is what
+        tells a stable picture from one that is about to die.
+        """
+        try:
+            payload = await self.get_streams()
+        except Go2RtcError:
+            return 0
+        entry = payload.get(name)
+        if not isinstance(entry, dict):
+            return 0
+        total = 0
+        for producer in entry.get("producers") or []:
+            if isinstance(producer, dict) and producer.get("id") is not None:
+                total += producer.get("bytes_recv") or 0
+        return total
+
+    async def stream_is_live(self, name: str) -> bool:
+        """Is the stream actually producing a picture right now?
+
+        A stream that carries a source is not the same thing as a stream
+        that works. go2rtc keeps the source in its config even when the
+        camera refused it, and it reports such a producer without an id
+        and without a single byte received.
+
+        That distinction decides whether a source may be written. A write
+        rebuilds the stream and detaches the producer, so writing into a
+        stream that is working is what makes a picture that was fine go
+        dark. Writing into a stream that is already broken costs nothing.
+
+        The whole stream list is asked for, not one stream with a video
+        request: go2rtc dials a camera when it is asked for media, and
+        this check must never dial anything.
+        """
+        try:
+            payload = await self.get_streams()
+        except Go2RtcError:
+            return False
+        entry = payload.get(name)
+        if not isinstance(entry, dict):
+            return False
+        for producer in entry.get("producers") or []:
+            if not isinstance(producer, dict):
+                continue
+            if producer.get("id") is None:
+                # A producer without an id never connected to anything.
+                continue
+            if (producer.get("bytes_recv") or 0) > 0:
+                return True
+        return False
 
     async def get_stream_sources(self, name: str) -> list[str]:
         """Return the source list of one stream.
@@ -327,7 +393,10 @@ class Go2RtcClient:
         """
         try:
             body = await self._request_text(
-                "GET", "/api/streams", params={"src": name, "video": ""}
+                "GET",
+                "/api/streams",
+                params={"src": name, "video": ""},
+                timeout=PROBE_TIMEOUT,
             )
         except Go2RtcError as err:
             _LOGGER.debug("Cannot probe %s: %s", name, err)
@@ -357,15 +426,44 @@ class Go2RtcClient:
 
         return StreamProbe(medias=medias, resolved_url=resolved)
 
-    async def set_preload(self, name: str) -> None:
+    async def get_preload(self) -> dict[str, Any]:
+        """Return the streams that are currently kept warm."""
+        try:
+            payload = await self._request("GET", "/api/preload")
+        except Go2RtcError:
+            return {}
+        if isinstance(payload, dict):
+            return payload
+        return {}
+
+    async def is_preloaded(self, name: str) -> bool:
+        """Tell whether a stream is already kept warm.
+
+        A preload that is written again restarts the consumer, and go2rtc
+        stops the producer with it. On a Xiaomi camera that means a new
+        P2P session every time the coordinator runs, so the picture
+        flickers and the camera is dialled over and over.
+        """
+        payload = await self.get_preload()
+        return name in payload
+
+    async def set_preload(self, name: str, video: str = "h264") -> None:
         """Keep a stream warm.
 
         Without a preload the producer is stopped when nobody is watching,
         and every time the picture is opened the camera has to be dialled
         again. On a Xiaomi camera that takes about sixteen seconds, so the
         preload turns a slow picture into a fast one.
+
+        The codec has to be the one the stream really carries. A preload
+        that asks for a codec the camera does not send is refused with an
+        error, and the stream stays without a preload - which means the
+        producer is torn down again and again.
         """
-        await self._request("PUT", "/api/preload", params={"src": name, "video": "h264"})
+        params = {"src": name}
+        if video:
+            params["video"] = video
+        await self._request("PUT", "/api/preload", params=params)
 
     async def delete_preload(self, name: str) -> None:
         """Stop keeping a stream warm."""

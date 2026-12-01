@@ -46,9 +46,15 @@ from .const import (
     SNAPSHOT_TIMEOUT_SECONDS,
     rtsp_url_for,
 )
-from .signature import CameraTarget, SignatureRefresher, put_stream
+from .signature import (
+    CameraTarget,
+    SignatureRefresher,
+    put_stream,
+    put_stream_verified,
+)
 from .transcode import (
     needs_transcode,
+    preload_codec,
     transcode_name,
     transcode_source,
     video_codec,
@@ -526,12 +532,38 @@ class XiaomiGo2RtcCoordinator(DataUpdateCoordinator[list[dict[str, Any]]]):
             if not stream_name:
                 continue
 
-            probe = await self.client.probe_stream(stream_name)
+            try:
+                probe = await self.client.probe_stream(stream_name)
+            except Exception as err:  # noqa: BLE001
+                # One camera that does not answer must not break the other
+                # cameras. The probe is a nice-to-have: it tells the codec
+                # and brings back the signature. Without it the camera
+                # keeps its current setup and is tried again later.
+                _LOGGER.warning(
+                    "Cannot probe the stream %s, keeping its current setup: %s",
+                    stream_name,
+                    err,
+                )
+                continue
+
             if probe.resolved_url:
                 await self._write_resolved(stream_name, probe.resolved_url)
 
             codec = video_codec(probe.medias)
             if not needs_transcode(codec):
+                # A camera that already speaks H.264 needs no transcoding
+                # stream, but it still needs a preload. Without one, go2rtc
+                # stops the producer as soon as the last consumer is gone,
+                # and the next snapshot dials the camera again. Every dial
+                # is a new P2P session with a new identity, and a camera
+                # that is dialled every fifteen seconds rebuilds its
+                # session over and over: the picture flickers, the camera
+                # gets hammered, and go2rtc logs a fresh dial every time.
+                #
+                # The preload is what makes one session last. It is the
+                # difference between a camera that is dialled once and one
+                # that is dialled forever.
+                await self._preload(stream_name, video=preload_codec(codec))
                 continue
 
             target = transcode_name(stream_name)
@@ -560,15 +592,39 @@ class XiaomiGo2RtcCoordinator(DataUpdateCoordinator[list[dict[str, Any]]]):
             camera[ATTR_VIDEO_CODEC] = codec
             camera[ATTR_TRANSCODE_STREAM] = target
 
+            # The native stream needs a preload as well.
+            #
+            # The native stream is the one that holds the direct session
+            # with the camera. Without a preload go2rtc stops its producer
+            # as soon as the last consumer is gone, and the next reader
+            # has to dial the camera again. Every dial is a new P2P
+            # session with a new identity, so a camera that is dialled
+            # every minute rebuilds its session over and over: the
+            # producer is torn down, the transcoding stream behind it
+            # loses its input, and the alias the other services read
+            # answers 404 until everything is back.
+            #
+            # The preload has to ask for the codec the camera really
+            # sends. A preload that asks for H.264 on a camera that
+            # speaks H.265 is refused, and the stream stays without one.
+            await self._preload(stream_name, video=preload_codec(codec))
+
             await self._preload(target)
 
     async def _write_resolved(self, stream_name: str, resolved: str) -> None:
         """Write a resolved signature back into a stream.
 
-        The resolved source comes first, so go2rtc uses it without asking
-        the cloud. The cloud source stays behind it as a fallback, because
-        it is the only one that can mint a fresh signature once the uplink
-        is back.
+        The resolved source goes in ALONE. It is the one direct source of
+        the camera, and it is the one that holds the P2P session.
+
+        A stream that also carries the cloud source has two direct sources
+        for one camera. go2rtc starts a producer for each of them, so the
+        camera is dialled twice and has to keep two sessions straight. The
+        one that loses is torn down and built again, which is a new session
+        every time - the picture flickers and the camera never gets to
+        settle.
+
+        One source, one session, one owner.
         """
         try:
             current = await self.client.get_stream_sources(stream_name)
@@ -578,26 +634,53 @@ class XiaomiGo2RtcCoordinator(DataUpdateCoordinator[list[dict[str, Any]]]):
             return
 
         already = [source for source in current if source.startswith("xiaomi://")]
-        if already and already[0] == resolved:
+        if already and already[0] == resolved and len(already) == 1:
             return
 
-        cloud = next((s for s in current if s.startswith("xiaomi://")), "")
-        sources = [resolved]
-        if cloud and cloud != resolved:
-            sources.append(cloud)
-        else:
-            sources.extend(s for s in current if not s.startswith("xiaomi://"))
-        await put_stream(self.client, stream_name, sources)
+        # A working picture is never taken apart for a signature.
+        #
+        # The write rebuilds the stream and detaches the producer, so
+        # writing into a stream that works is what makes a picture that
+        # was fine go dark. This check runs every five minutes, so a
+        # signature that the camera refuses would otherwise take the
+        # camera down again and again.
+        if await self.client.stream_is_live(stream_name):
+            return
 
-    async def _preload(self, stream_name: str) -> None:
+        sources = [resolved]
+        sources.extend(s for s in current if not s.startswith("xiaomi://"))
+
+        # The write is only kept when the picture really comes back. A
+        # camera that refuses the signature gets its previous source
+        # back, so it is left with something that works.
+        cloud = [source for source in current if source.startswith("xiaomi://")]
+        fallback = cloud if cloud else None
+        await put_stream_verified(
+            self.client, stream_name, sources, fallback=fallback
+        )
+
+    async def _preload(self, stream_name: str, video: str = "h264") -> None:
         """Keep a transcoded stream warm.
 
         Without a preload the transcoder is stopped when nobody is watching,
         and the next time the picture is opened the whole chain - dial the
         camera, start ffmpeg, wait for the first frame - has to start over.
         """
+        # Only write the preload when it is missing.
+        #
+        # A preload that is written again restarts the consumer, and go2rtc
+        # stops the producer with it. On a Xiaomi camera that means a new
+        # P2P session every time the coordinator runs, so the picture
+        # flickers, the camera is dialled over and over, and the session
+        # never gets to settle.
         try:
-            await self.client.set_preload(stream_name)
+            if await self.client.is_preloaded(stream_name):
+                return
+        except Go2RtcError as err:
+            _LOGGER.debug("Cannot read the preload of %s: %s", stream_name, err)
+
+        try:
+            await self.client.set_preload(stream_name, video=video)
         except Go2RtcError as err:
             _LOGGER.debug("Cannot preload %s: %s", stream_name, err)
 

@@ -80,6 +80,16 @@ LOGIN_ERROR_VERIFY_EMAIL: Final = "verify_email"
 # single request, so this only needs to cover a local round trip.
 API_TIMEOUT: Final = 15
 
+# How long to wait for a probe of one stream.
+#
+# A probe makes go2rtc dial the camera, and a camera that does not answer
+# makes go2rtc wait about twenty seconds before it gives up. The client
+# has to wait longer than go2rtc does. A client that gives up first
+# cancels the request, and a cancelled request is not something the caller
+# can catch: it tears down whatever was waiting for it, and one camera
+# that is not answering would break the whole integration.
+PROBE_TIMEOUT: Final = 45
+
 # The stream source of a camera entity points at the go2rtc RTSP server.
 # go2rtc serves every configured stream under its own name.
 ATTR_STREAM_NAME: Final = "stream_name"

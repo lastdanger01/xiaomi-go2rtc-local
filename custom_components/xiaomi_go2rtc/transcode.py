@@ -104,6 +104,22 @@ def needs_transcode(codec: str) -> bool:
     return codec in BROWSER_UNUSABLE_VIDEO_CODECS
 
 
+def preload_codec(codec: str) -> str:
+    """Return the codec a preload has to ask for.
+
+    A preload that asks for a codec the camera does not send is refused
+    by go2rtc, and the stream stays without a preload. A stream without a
+    preload has its producer torn down as soon as the last consumer is
+    gone, so the camera is dialled again and again.
+    """
+    codec = (codec or "").upper()
+    if codec in ("H265", "HEVC"):
+        return "h265"
+    if codec in ("H264", "AVC"):
+        return "h264"
+    return "h264"
+
+
 def transcode_name(stream: str) -> str:
     """Return the name of the transcoding stream of one stream."""
     return f"{stream}{TRANSCODE_SUFFIX}"
@@ -146,6 +162,7 @@ __all__ = [
     "FFMPEG_TIMEOUT_SECONDS",
     "TRANSCODE_SUFFIX",
     "needs_transcode",
+    "preload_codec",
     "parse_media_codecs",
     "transcode_name",
     "transcode_origin",

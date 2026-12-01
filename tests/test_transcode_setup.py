@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import json
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import patch, AsyncMock
 
 from homeassistant.core import HomeAssistant
 import pytest
@@ -102,9 +102,13 @@ def written() -> dict[str, Any]:
 
 
 @pytest.fixture
-def camera_case() -> dict[str, Any]:
-    """Return the camera, the config and the probe of the tested case."""
-    return {
+def camera_case(request: Any) -> dict[str, Any]:
+    """Return the camera, the config and the probe of the tested case.
+
+    A test can replace the case with an indirect parameter, which is how
+    the same setup is used for a camera that speaks H.264.
+    """
+    case = {
         "url": H265_URL,
         "did": "2000000002",
         "name": "攝影機",
@@ -113,6 +117,10 @@ def camera_case() -> dict[str, Any]:
         "config": H265_CONFIG_YAML,
         "probe": H265_PROBE,
     }
+    override = getattr(request, "param", None)
+    if override:
+        case.update(override)
+    return case
 
 
 @pytest.fixture(autouse=True)
@@ -136,7 +144,10 @@ def fake_go2rtc(written: dict[str, Any], camera_case: dict[str, Any]) -> Any:
                         "sources": [
                             {
                                 "name": camera_case["name"],
-                                "info": "ip: 192.0.2.158, mac: AA:BB:CC:DD:EE:FF",
+                                "info": (
+                                    f"ip: {camera_case['ip']},"
+                                    " mac: AA:BB:CC:DD:EE:FF"
+                                ),
                                 "url": camera_case["url"],
                             }
                         ]
@@ -146,7 +157,24 @@ def fake_go2rtc(written: dict[str, Any], camera_case: dict[str, Any]) -> Any:
         if path == "/api/streams" and method == "GET":
             if params.get("src") == camera_case["stream"]:
                 return json.dumps(camera_case["probe"])
-            return json.dumps({})
+            if params.get("src"):
+                return json.dumps({})
+            # The whole stream list: a stream that was written to is
+            # reported as a producer that really receives bytes, so the
+            # integration can see that a write brought the picture back.
+            live = {}
+            for name, sources in written["streams"]:
+                live[name] = {
+                    "producers": [
+                        {
+                            "id": 1,
+                            "bytes_recv": 1024,
+                            "url": sources[0] if sources else "",
+                        }
+                    ],
+                    "consumers": [],
+                }
+            return json.dumps(live)
         if path == "/api/streams" and method == "PUT":
             sources = params.get("src") or []
             if isinstance(sources, str):
@@ -162,6 +190,22 @@ def fake_go2rtc(written: dict[str, Any], camera_case: dict[str, Any]) -> Any:
     with patch(
         "custom_components.xiaomi_go2rtc.api.Go2RtcClient._request_text",
         _fake_request_text,
+    ):
+        yield
+
+
+
+@pytest.fixture(autouse=True)
+def no_waiting() -> None:
+    """Let the integration check as often as it likes, without waiting.
+
+    A write is only kept when the picture comes back. In a test that
+    would mean a real wait of nearly a minute per write, so the wait is
+    removed here. The real timing is verified on the hardware.
+    """
+    with patch(
+        "custom_components.xiaomi_go2rtc.signature._sleep",
+        new=AsyncMock(return_value=None),
     ):
         yield
 
@@ -258,8 +302,9 @@ async def test_the_resolved_signature_is_written_back(
     sources = written_to_stream[0][1]
     assert sources[0].startswith("xiaomi://192.0.2.158?")
     assert "client_private=aa" in sources[0]
-    # The cloud source stays behind it as a fallback.
-    assert any("1000000001" in source for source in sources[1:])
+    # The signed source goes in ALONE. A second direct source would give
+    # the camera two P2P sessions to keep straight.
+    assert len(sources) == 1
 
 
 async def test_the_signature_is_not_written_into_the_transcoding_stream(
@@ -318,3 +363,37 @@ async def test_a_camera_that_speaks_h264_is_left_alone(
 
     created = [item for item in written["streams"] if item[0] == "xiaomi_cam161_h264"]
     assert not created, "a transcoder was started for a camera that needs none"
+
+
+@pytest.mark.parametrize(
+    "camera_case",
+    [
+        {
+            "url": H264_URL,
+            "did": "2000000003",
+            "ip": "192.0.2.161",
+            "stream": "xiaomi_cam161",
+            "config": H264_CONFIG_YAML,
+            "probe": H264_PROBE,
+        }
+    ],
+    indirect=True,
+)
+async def test_a_camera_that_speaks_h264_is_kept_warm_too(
+    hass: HomeAssistant, config_entry: MockConfigEntry, written: dict[str, Any]
+) -> None:
+    """A camera that needs no transcoding still needs a preload.
+
+    go2rtc stops the producer as soon as the last consumer is gone. The
+    next snapshot then dials the camera again, and every dial is a new
+    P2P session with a new identity: the camera is dialled every fifteen
+    seconds, the picture flickers, and the camera never settles.
+
+    The preload is what makes one session last. It is the difference
+    between a camera that is dialled once and one that is dialled forever.
+    """
+    await _setup(hass, config_entry)
+
+    assert "xiaomi_cam161" in written["preload"], (
+        "the native stream of a camera that speaks H.264 was not preloaded"
+    )
