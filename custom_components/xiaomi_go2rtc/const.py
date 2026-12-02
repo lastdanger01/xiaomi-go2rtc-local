@@ -162,3 +162,20 @@ SNAPSHOT_REQUEST_TIMEOUT_SECONDS: Final = 8
 # background task has to get a fresh picture every round, and a cached
 # picture would keep refreshing its own lifetime and never be replaced.
 SNAPSHOT_CACHE: Final = "10s"
+
+# How long the client waits between two byte counts before it decides that a
+# producer has stopped receiving.
+#
+# A producer that exists but no longer receives bytes is the failure that
+# hides the longest. go2rtc keeps the producer in its stream list: the id
+# stays, the byte counter stays at the value it reached, and the preload
+# consumer stays attached to it. Nothing moves any more.
+#
+# Every check that only asks "are there bytes?" answers "yes" for such a
+# stream, so the integration believes the camera works, never rewrites the
+# signature and never falls back to the cloud source. The camera stays dark
+# until somebody restarts go2rtc by hand.
+#
+# A security camera streams continuously, so a pause of this length without
+# a single new byte means the session is dead.
+STALL_CHECK_SECONDS: Final = 8

@@ -7,6 +7,7 @@ signatures. Everything here is plain go2rtc API traffic.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from dataclasses import dataclass, field
 import json
@@ -19,6 +20,7 @@ import yaml
 from .const import (
     API_TIMEOUT,
     PROBE_TIMEOUT,
+    STALL_CHECK_SECONDS,
     LOGIN_ERROR_CAPTCHA,
     LOGIN_ERROR_VERIFY_EMAIL,
     LOGIN_ERROR_VERIFY_PHONE,
@@ -282,6 +284,56 @@ class Go2RtcClient:
                 return True
         return False
 
+    async def stream_is_stalled(self, name: str) -> bool:
+        """Is the producer of a stream stuck, no longer receiving bytes?
+
+        This is the failure that hides the longest. go2rtc keeps a dead
+        session in its stream list: the producer keeps its id, the byte
+        counter keeps the value it reached, and the preload consumer stays
+        attached to it. Nothing moves any more, but everything still looks
+        like a working producer.
+
+        A check that only asks "are there bytes?" answers "yes" for such a
+        stream. The integration then believes the camera works, so it never
+        rewrites the expired signature and never falls back to the cloud
+        source. The camera stays dark until somebody restarts go2rtc by
+        hand.
+
+        So the byte counter is read twice, a moment apart. A camera that
+        streams continuously has to show more bytes in between. A producer
+        that did not receive a single byte in that window is dead, whatever
+        its id says.
+
+        A stream without any bytes is not a stall: it has no producer that
+        ever received anything, and the caller already treats that as "no
+        picture".
+        """
+        first = await self.stream_bytes(name)
+        if first <= 0:
+            return False
+        await asyncio.sleep(STALL_CHECK_SECONDS)
+        second = await self.stream_bytes(name)
+        if second <= 0:
+            return False
+        return second == first
+
+    async def stream_is_working(self, name: str) -> bool:
+        """Is the stream really carrying a picture right now?
+
+        This is the question that decides whether a source may be written.
+        A write rebuilds the stream and detaches the producer, so writing
+        into a stream that works is what makes a picture that was fine go
+        dark, and refusing to write into a stream that is already broken
+        means the camera never comes back.
+
+        Both sides need to be checked. A producer without an id never
+        connected to anything, and a producer whose byte counter does not
+        move any more is the leftover of a session that died.
+        """
+        if not await self.stream_is_live(name):
+            return False
+        return not await self.stream_is_stalled(name)
+
     async def get_stream_sources(self, name: str) -> list[str]:
         """Return the source list of one stream.
 
@@ -437,15 +489,47 @@ class Go2RtcClient:
         return {}
 
     async def is_preloaded(self, name: str) -> bool:
-        """Tell whether a stream is already kept warm.
+        """Tell whether a stream is really kept warm right now.
 
         A preload that is written again restarts the consumer, and go2rtc
         stops the producer with it. On a Xiaomi camera that means a new
         P2P session every time the coordinator runs, so the picture
         flickers and the camera is dialled over and over.
+
+        The name in the preload list is not enough. Rewriting a stream
+        (``PUT /api/streams``) rebuilds the stream object and detaches
+        the preload consumer from it, but go2rtc keeps the name in
+        ``/api/preload``. The list then says the stream is warm while the
+        new stream has no consumer at all, so the producer never comes
+        back: go2rtc reports it without an id and without a single byte.
+
+        That is a deadlock, because the caller uses this answer to decide
+        whether to write the preload again. It would answer "yes, it is
+        already warm" and never write it, so the camera would stay dark
+        and the refresher would keep rewriting the signature of a camera
+        that is not answering.
+
+        So the consumer has to be checked as well: a preload only counts
+        when its consumer is attached to the stream that is live now.
         """
         payload = await self.get_preload()
-        return name in payload
+        entry = payload.get(name)
+        if not isinstance(entry, dict):
+            return False
+        consumer_id = (entry.get("consumer") or {}).get("id")
+        if consumer_id is None:
+            return False
+        try:
+            streams = await self.get_streams()
+        except Go2RtcError:
+            return False
+        stream = streams.get(name)
+        if not isinstance(stream, dict):
+            return False
+        for consumer in stream.get("consumers") or []:
+            if isinstance(consumer, dict) and consumer.get("id") == consumer_id:
+                return True
+        return False
 
     async def set_preload(self, name: str, video: str = "h264") -> None:
         """Keep a stream warm.
@@ -468,6 +552,55 @@ class Go2RtcClient:
     async def delete_preload(self, name: str) -> None:
         """Stop keeping a stream warm."""
         await self._request("DELETE", "/api/preload", params={"src": name})
+
+    async def preload_params(self, name: str) -> dict[str, str]:
+        """Return the query a preload of a stream was written with.
+
+        go2rtc answers ``/api/preload`` with the query it remembers, for
+        example ``video=h265``. The codec has to be the one the camera
+        really sends: a preload that asks for the wrong codec is refused
+        and the stream stays without one.
+        """
+        payload = await self.get_preload()
+        entry = payload.get(name)
+        if not isinstance(entry, dict):
+            return {}
+        query = entry.get("query")
+        if isinstance(query, dict):
+            return {str(k): str(v) for k, v in query.items()}
+        if not isinstance(query, str) or not query.strip():
+            return {}
+        params: dict[str, str] = {}
+        for part in query.split("&"):
+            if not part:
+                continue
+            key, _, value = part.partition("=")
+            params[key] = value
+        return params
+
+    async def reapply_preload(self, name: str) -> bool:
+        """Attach the preload consumer to a stream that was just rebuilt.
+
+        Rewriting a stream rebuilds the stream object, and the preload
+        consumer is detached from it. go2rtc keeps the name in
+        ``/api/preload``, but the new stream has no consumer, so it never
+        dials the camera: the producer stays without an id and without a
+        single byte.
+
+        That is not a cosmetic problem. A stream that nobody watches is
+        not dialled at all, so a rebuilt stream has to get its consumer
+        back before it can be called working.
+
+        The preload is written with the same query it had before, because
+        the codec has to stay the one the camera sends.
+        """
+        params = await self.preload_params(name)
+        if not params:
+            return False
+        await self._request(
+            "PUT", "/api/preload", params={"src": name, **params}
+        )
+        return True
 
     async def get_log_level(self) -> str:
         """Return the log level of the go2rtc instance.

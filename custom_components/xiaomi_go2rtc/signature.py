@@ -467,10 +467,18 @@ async def put_stream(
     rewrite races with the next write. When the two collide the API
     answers 400 even though the config on disk is fine. A short retry
     clears it.
+
+    The write rebuilds the stream object, and that detaches the preload
+    consumer from it. go2rtc keeps the name in ``/api/preload``, but the
+    new stream has no consumer, so it never dials the camera: the
+    producer stays without an id and without a single byte. The preload
+    is therefore put back right after the write, before anything asks
+    whether the stream works.
     """
     for attempt in range(retries):
         try:
             await client.set_stream_sources(name, sources)
+            await _reapply_preload(client, name)
             return True
         except Go2RtcError as err:
             if attempt == retries - 1:
@@ -480,6 +488,20 @@ async def put_stream(
                 return False
             await _sleep(1.5 * (attempt + 1))
     return False
+
+
+async def _reapply_preload(client: Go2RtcClient, name: str) -> bool:
+    """Put the preload consumer back on a stream that was just rebuilt.
+
+    A stream without a consumer is not dialled at all, so a rebuilt
+    stream stays dark until the preload is back. The query the preload
+    had is kept, because the codec has to stay the one the camera sends.
+    """
+    try:
+        return await client.reapply_preload(name)
+    except Go2RtcError as err:
+        _LOGGER.debug("Cannot put the preload of %s back: %s", name, err)
+        return False
 
 
 async def put_stream_verified(
@@ -578,7 +600,14 @@ async def refresh_camera(
     # Does the picture work right now?
     #
     # A source in the config is not the same thing as a working camera.
-    live = await client.stream_is_live(camera.stream_name)
+    #
+    # "Working" means the byte counter still moves. A producer that is
+    # there but stopped receiving is the leftover of a session that died:
+    # go2rtc keeps it, the preload stays attached to it, and the camera
+    # stays dark. Treating that as a working picture is what kept the
+    # integration from ever rewriting the expired signature or falling
+    # back to the cloud source.
+    live = await client.stream_is_working(camera.stream_name)
 
     if live and installed:
         # The camera works with a signature. It is left alone.

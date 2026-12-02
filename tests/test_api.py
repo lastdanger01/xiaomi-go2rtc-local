@@ -349,3 +349,175 @@ def _run(coro: Any) -> Any:
     import asyncio
 
     return asyncio.run(coro)
+
+
+# --- preload ---------------------------------------------------------------
+
+
+def test_is_preloaded_needs_the_consumer_on_the_stream() -> None:
+    """A name in the preload list is not enough to call a stream warm.
+
+    Rewriting a stream rebuilds the stream object and detaches the preload
+    consumer from it, but go2rtc keeps the name in /api/preload. The list
+    then says the stream is warm while the stream has no consumer at all,
+    so the producer never comes back and the caller never writes the
+    preload again.
+    """
+    preload = json.dumps(
+        {
+            "xiaomi_cam309483277": {
+                "consumer": {"id": 111, "format_name": "preload"},
+                "query": "video=h265",
+            }
+        }
+    )
+    detached = json.dumps(
+        {
+            "xiaomi_cam309483277": {
+                "producers": [{"id": None, "bytes_recv": None}],
+                "consumers": [],
+            }
+        }
+    )
+    attached = json.dumps(
+        {
+            "xiaomi_cam309483277": {
+                "producers": [{"id": 222, "bytes_recv": 1024}],
+                "consumers": [{"id": 111, "format_name": "preload"}],
+            }
+        }
+    )
+
+    session = FakeSession(
+        {
+            "GET api/preload": FakeResponse(200, preload),
+            "GET api/streams": FakeResponse(200, detached),
+        }
+    )
+    client = Go2RtcClient.create("http://go2rtc:1984", session)  # type: ignore[arg-type]
+    assert _run(client.is_preloaded("xiaomi_cam309483277")) is False
+
+    session = FakeSession(
+        {
+            "GET api/preload": FakeResponse(200, preload),
+            "GET api/streams": FakeResponse(200, attached),
+        }
+    )
+    client = Go2RtcClient.create("http://go2rtc:1984", session)  # type: ignore[arg-type]
+    assert _run(client.is_preloaded("xiaomi_cam309483277")) is True
+
+
+def test_reapply_preload_keeps_the_codec_of_the_camera() -> None:
+    """The preload is put back with the query it had before.
+
+    The codec has to stay the one the camera sends: a preload that asks
+    for the wrong codec is refused and the stream stays without one.
+    """
+    preload = json.dumps(
+        {
+            "xiaomi_cam309483277": {
+                "consumer": {"id": 111, "format_name": "preload"},
+                "query": "video=h265",
+            }
+        }
+    )
+    session = FakeSession(
+        {
+            "GET api/preload": FakeResponse(200, preload),
+            "PUT api/preload": FakeResponse(200, ""),
+        }
+    )
+    client = Go2RtcClient.create("http://go2rtc:1984", session)  # type: ignore[arg-type]
+
+    assert _run(client.reapply_preload("xiaomi_cam309483277")) is True
+
+    written = [
+        (method, kwargs.get("params"))
+        for method, _url, kwargs in session.requests
+        if method == "PUT"
+    ]
+    assert written == [
+        ("PUT", {"src": "xiaomi_cam309483277", "video": "h265"})
+    ]
+
+
+def test_reapply_preload_does_nothing_without_a_preload() -> None:
+    """A stream that was never preloaded has no query to write back."""
+    session = FakeSession({"GET api/preload": FakeResponse(200, "{}")})
+    client = Go2RtcClient.create("http://go2rtc:1984", session)  # type: ignore[arg-type]
+
+    assert _run(client.reapply_preload("xiaomi_cam309483277")) is False
+    assert not [r for r in session.requests if r[0] == "PUT"]
+
+
+# --- stall detection -------------------------------------------------------
+
+
+def test_a_frozen_producer_is_not_a_working_picture() -> None:
+    """A producer that stopped receiving is the leftover of a dead session.
+
+    go2rtc keeps the producer in its stream list: the id stays, the byte
+    counter stays at the value it reached, and the preload consumer stays
+    attached to it. A check that only asks "are there bytes?" calls that a
+    working picture, so the integration never rewrites the expired
+    signature and never falls back to the cloud source. The camera stays
+    dark until somebody restarts go2rtc by hand.
+    """
+    frozen = json.dumps(
+        {
+            "xiaomi_cam309483277": {
+                "producers": [{"id": 27, "bytes_recv": 667959874}],
+                "consumers": [{"id": 26, "format_name": "preload"}],
+            }
+        }
+    )
+    session = FakeSession({"GET api/streams": FakeResponse(200, frozen)})
+    client = Go2RtcClient.create("http://go2rtc:1984", session)  # type: ignore[arg-type]
+
+    with patch("asyncio.sleep", new=AsyncMock()):
+        assert _run(client.stream_is_stalled("xiaomi_cam309483277")) is True
+        assert _run(client.stream_is_working("xiaomi_cam309483277")) is False
+
+
+def test_a_producer_that_still_receives_is_a_working_picture() -> None:
+    """A camera that streams keeps counting bytes, so it is left alone."""
+    growing = json.dumps(
+        {
+            "xiaomi_cam309483277": {
+                "producers": [{"id": 27, "bytes_recv": 667959874}],
+                "consumers": [{"id": 26, "format_name": "preload"}],
+            }
+        }
+    )
+    session = FakeSession({"GET api/streams": FakeResponse(200, growing)})
+    client = Go2RtcClient.create("http://go2rtc:1984", session)  # type: ignore[arg-type]
+
+    counts = iter([100, 200, 300, 400])
+
+    async def _bytes(_self: Any, _name: str) -> int:
+        return next(counts)
+
+    with patch.object(Go2RtcClient, "stream_bytes", new=_bytes):
+        assert _run(client.stream_is_working("xiaomi_cam309483277")) is True
+
+
+def test_a_producer_without_an_id_is_not_a_stall() -> None:
+    """A producer that never connected has no bytes to compare.
+
+    That is not a frozen session, it is a stream that never came up. The
+    caller treats it as "no picture" anyway.
+    """
+    never = json.dumps(
+        {
+            "xiaomi_cam309483277": {
+                "producers": [{"id": None, "bytes_recv": None}],
+                "consumers": [],
+            }
+        }
+    )
+    session = FakeSession({"GET api/streams": FakeResponse(200, never)})
+    client = Go2RtcClient.create("http://go2rtc:1984", session)  # type: ignore[arg-type]
+
+    with patch("asyncio.sleep", new=AsyncMock()):
+        assert _run(client.stream_is_stalled("xiaomi_cam309483277")) is False
+        assert _run(client.stream_is_working("xiaomi_cam309483277")) is False

@@ -644,7 +644,11 @@ class XiaomiGo2RtcCoordinator(DataUpdateCoordinator[list[dict[str, Any]]]):
         # was fine go dark. This check runs every five minutes, so a
         # signature that the camera refuses would otherwise take the
         # camera down again and again.
-        if await self.client.stream_is_live(stream_name):
+        #
+        # "Working" means the byte counter still moves. A producer that
+        # is there but stopped receiving is a dead session, and a dead
+        # session has to be replaced rather than left alone.
+        if await self.client.stream_is_working(stream_name):
             return
 
         sources = [resolved]

@@ -69,6 +69,7 @@ def _client(
     client.set_stream_sources = AsyncMock(return_value=None)
     client.stream_is_live = AsyncMock(return_value=live)
     client.stream_bytes = AsyncMock(return_value=1024 if live else 0)
+    client.stream_is_working = AsyncMock(return_value=live)
     return client
 
 
@@ -119,6 +120,14 @@ def _accepting(log: str, sources: list[str] | None = None) -> AsyncMock:
         return counter["bytes"]
 
     client.stream_bytes = AsyncMock(side_effect=_bytes)
+
+    async def _working(name: str) -> bool:
+        """The camera works while it keeps receiving bytes."""
+        if not state["live"]:
+            return False
+        return await _bytes(name) != await _bytes(name)
+
+    client.stream_is_working = AsyncMock(side_effect=_working)
     return client
 
 
@@ -745,3 +754,39 @@ async def test_the_refusal_backoff_grows() -> None:
     third = state.refused_backoff_seconds
 
     assert first < second < third
+
+
+@pytest.mark.asyncio
+async def test_a_frozen_camera_is_helped_by_the_cloud_source() -> None:
+    """A camera whose producer stopped receiving is a dead camera.
+
+    The producer is still there: it keeps its id, its byte counter and the
+    preload consumer that is attached to it. A check that only asks "are
+    there bytes?" calls that a working picture, so the refresher believes
+    the camera is fine, never rewrites the expired signature and never
+    falls back to the cloud source. The camera stays dark until somebody
+    restarts go2rtc by hand.
+
+    So the frozen producer has to be recognised as a dead camera, and the
+    cloud source has to be written.
+    """
+    log = _log_line(f"xiaomi: dial {SIGNED_URL}")
+    client = _accepting(log, sources=[SIGNED_URL])
+
+    async def _frozen(name: str) -> bool:
+        """The producer exists but no longer receives anything."""
+        return False
+
+    client.stream_is_working = AsyncMock(side_effect=_frozen)
+
+    await refresh_camera(client, CAMERA)
+
+    written = [
+        call.args[1][0]
+        for call in client.set_stream_sources.await_args_list
+        if call.args[1]
+    ]
+    assert written, "the frozen camera was left alone"
+    assert written[0] == cloud_source(CAMERA), (
+        "the cloud source was not written into the frozen camera"
+    )
